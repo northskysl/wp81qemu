@@ -1,0 +1,48 @@
+License
+=======
+
+This repository mixes original tooling with code derived from QEMU, so it is
+offered under two licenses depending on the file:
+
+1. Original scripts and tools — MIT License
+   -----------------------------------------
+   Applies to everything under `tools/`, `scripts/`, and the documentation,
+   EXCEPT where noted below:
+
+   MIT License
+
+   Copyright (c) 2026 Northsky
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+2. QEMU-derived code — GPLv2
+   -------------------------
+   `qemu/wp81-emulator.patch` modifies QEMU and includes `hw/hyperv/hv-input.c`,
+   which is derived from QEMU's `hw/hyperv/hv-balloon.c` and follows QEMU's
+   coding and licensing conventions. QEMU is licensed under the GNU General
+   Public License, version 2. That patch (and any code it produces when applied
+   to QEMU) is therefore distributed under the **GPLv2**, matching QEMU. See
+   <https://www.gnu.org/licenses/old-licenses/gpl-2.0.html>.
+
+   `firmware/vgabios-480x800.bin` is a modified copy of QEMU's
+   `vgabios-stdvga.bin`; redistribute it under the same terms as the QEMU VGA
+   BIOS it derives from.
+
+No Microsoft code, binaries, or emulator images are included in this
+repository. See the README's Legal section.

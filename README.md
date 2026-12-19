@@ -1,0 +1,222 @@
+# Windows Phone 8.1 Update 1 on QEMU/KVM — no Hyper-V, no nested virtualization
+
+*by Northsky*
+
+Run the official **Windows Phone 8.1 Update 1** emulator image (from the WP 8.1
+SDK) directly under QEMU/KVM on Linux, with accurate touch, phone-resolution
+portrait display, working networking, and a **BCD-only defeat of code
+integrity** — then use it as a test bed for modernizing TLS and OS components on WP 8.1.
+
+Everything here was done on a throwaway qcow2 overlay; the master VHDs are
+never written to. No Hyper-V, no nested virtualization, no Windows host.
+
+```
+ ┌─────────────────────────────────────────────────────────────┐
+ │  firmware (legacy BIOS) → bootmgr → mobilestartup.exe →     │
+ │  winload.exe → ntoskrnl + ci.dll → user-mode DLLs           │
+ └─────────────────────────────────────────────────────────────┘
+    bootmgr: modifiable (not self-verified)     ← proven
+    mobilestartup/winload: verified by bootmgr  ← proven (black screen / Auto Repair)
+    ci.dll: verifies every user-mode image      ← THE WALL
+    ...until:  BCD loadoptions " TESTSIGNING" (smuggled, CVE-2015-2552)
+               → ci!CiInitialize relaxes user-mode CI → modified DLLs load
+```
+
+## Highlights
+
+- **Boots to the Start screen** of the real WP 8.1 Update 1 emulator image on
+  stock-ish QEMU + KVM (x86, legacy BIOS / Hyper-V Gen1 style boot).
+- **Accurate touch**: a new QEMU VMBus device `hv-input` implementing the
+  Hyper-V synthetic HID mouse protocol (the same one Linux `hid-hyperv.c`
+  speaks); taps land 1:1 on the 480×800 phone UI.
+- **480×800 portrait display** from boot through the Start screen, via a
+  patched VGA BIOS whose VBE mode list is rewritten to phone sizes.
+- **Working networking**: `dc21x4vm.sys` (Hyper-V "legacy network adapter")
+  only binds hardware presenting PCI config dword `0x7C == 0xDEADDEED`; a new
+  `tulip-21140` QEMU device does. Guest gets DHCP, DNS, and makes TLS 1.2
+  connections; automatic root-certificate update (ctldl.windowsupdate.com)
+  works, so Let's Encrypt / DigiCert G2 chains validate.
+- **Code integrity defeated with a BCD edit only** (no bootmgr/winload/ci.dll
+  binary patching): smuggle `TESTSIGNING` past winload's option scrubber using
+  the CVE-2015-2552 UTF-16→ANSI low-byte truncation flaw. Verified: a modified
+  (effectively unsigned) system DLL loads and the system stays stable.
+- **Deep reverse-engineering notes** of the WP 8.1 boot chain, winload's
+  option scrubber, ntoskrnl's CI-flag parser, and ci.dll's `CiInitialize`
+  (see `docs/`).
+
+## Repository layout
+
+```
+README.md                  this file
+docs/
+  ENGINEERING-LOG.md       technical record: boot chain, CI bypass RE, touch/
+                           display/networking, TLS plan, offline-edit workflows
+tools/
+  bcd_smuggle.py           add/remove a smuggled BCD loadoptions element (CVE-2015-2552)
+  dump_bcd.py              dump BCD hive structure
+  fat_read.py / fat_write.py        read/write files in the FAT EFIESP partition image
+  hive_replay.py           replay Win8.1 .LOG1/.LOG2 hive logs (dirty-hive fix)
+  ntfs_inplace.py          replace a file inside an NTFS partition image in place
+  ntfs_set_initsize.py     raise a file's initialized size in NTFS (for hive growth)
+  push_partition.py        write changed 4 KiB ranges of a partition image into a qcow2
+  peimports.py             PE import table → IAT addresses
+  regread.py               read values from offline Windows registry hives
+  sslp_table.py            dump NCRYPTSSLP.DLL's cipher-suite table
+  vmctl.py                 QMP control: screendump, input events, for headless UI tests
+qemu/
+  wp81-emulator.patch      QEMU changes: hv-input device + tulip-21140 NIC
+  README.md                how to build
+firmware/
+  vgabios-480x800.bin      VGA BIOS with VBE modes rewritten to 480×800
+scripts/
+  run-wp81.sh              launch script (overlay safety checks, touch, NIC, tracing)
+```
+
+**Not included:** the Microsoft emulator VHDs and any Microsoft binaries. You
+must supply your own copy of `flash.update1.vhd` from the *Windows Phone 8.1
+SDK* emulator images (`...\Microsoft SDKs\Windows Phone\v8.1\Emulation\Images\`).
+See [Legal](#legal).
+
+## Requirements
+
+- Linux x86_64 with KVM
+- QEMU ≥ 8.x **plus the patch in `qemu/`** (or a build from this project's
+  QEMU fork); `qemu-img`, `qemu-io`
+- Python 3 with `python3-hivex` (Debian/Ubuntu: `python3-hivex libhivex0`)
+- The WP 8.1 Update 1 emulator image `flash.update1.vhd` (VHD format, ~1.65 GiB)
+- Optional: `ntfs-3g` tools (`ntfscat`, `ntfsls`) for inspecting the OS partition
+
+## Quick start
+
+```bash
+# 1. put flash.update1.vhd in the repo root (or edit scripts/run-wp81.sh)
+
+# 2. build QEMU with the patch (see qemu/README.md), then:
+cd qemu && git apply ../wp81-emulator.patch   # or use the prebuilt binary
+# ... build as usual (x86_64-softmmu target is enough) ...
+
+# 3. create the overlay and boot (the script refuses to boot a master VHD)
+./scripts/run-wp81.sh
+```
+
+The script creates `test.qcow2` on top of `flash.update1.vhd` if missing, and
+boots with touch (`hv-input`), the 480×800 VGA BIOS, and the tulip-21140 NIC
+on user-mode networking (guest gets 10.0.2.15). Monitor socket: `work/mon.sock`.
+
+### Defeating code integrity (the BCD smuggle)
+
+```bash
+# extract the EFIESP partition (MBR partition 1, LBA 1, 32 MiB FAT16)
+qemu-img dd -f qcow2 -O raw if=test.qcow2 of=efiesp.img bs=512 skip=1 count=65536
+
+# add the smuggled TESTSIGNING loadoptions element to the BCD hive
+python3 tools/fat_read.py efiesp.img boot/bcd bcd
+python3 tools/bcd_smuggle.py add bcd TESTSIGNING --pos 2 -o bcd.new
+python3 tools/fat_write.py efiesp.img boot/bcd bcd.new
+
+# push the modified EFIESP back into the overlay (start sector 1)
+python3 tools/push_partition.py efiesp.orig.img efiesp.img test.qcow2 1
+```
+
+Reboot. The kernel now receives ` TESTSIGNING` on its command line and
+`ci.dll` relaxes user-mode code integrity — modified system DLLs load.
+
+> **Why `TESTSIGNING` and not the others?** In this build,
+> `DISABLE_INTEGRITY_CHECKS` computes a zero CI flag word which
+> `ci!CiInitialize` rejects as `STATUS_INVALID_PARAMETER`, and
+> `NOINTEGRITYCHECKS` is not parsed by this kernel at all. Details in
+> `docs/ENGINEERING-LOG.md` §3 ("The solution: BCD-only TESTSIGNING smuggle").
+
+### Replacing a system DLL (the TLS work)
+
+```bash
+# extract MainOS (MBR partition 5, start sector 88193)
+qemu-img dd -f qcow2 -O raw if=test.qcow2 of=mainos.img bs=512 skip=88193 count=5022840
+
+# swap in a patched DLL (keep a copy of the original first!)
+cp mainos.img mainos.orig.img
+python3 tools/ntfs_inplace.py mainos.img /Windows/system32/NCRYPTSSLP.DLL patched.DLL
+
+# push the changed ranges back
+python3 tools/push_partition.py mainos.orig.img mainos.img test.qcow2 88193
+```
+
+> ⚠️ **Every byte is live.** An early "harmless" test patch corrupted one
+> character of a cipher-suite *name* string in NCRYPTSSLP.DLL; CI happily
+> loaded the image under TESTSIGNING, but the corrupted name broke TLS at
+> runtime and caused spontaneous reboots. Fix strings carefully and recompute
+> PE checksums.
+
+## The CI bypass, in one paragraph
+
+WP 8.1's `winload.exe` reads the `loadoptions` string from BCD element
+`0x12000030`, scrubs forbidden tokens (`DISABLE_INTEGRITY_CHECKS`,
+`NOINTEGRITYCHECKS`, `DISABLEELAMDRIVERS`, and — conditionally —
+`TESTSIGNING`/`DEBUG`) with a case-sensitive **UTF-16** substring search, then
+converts the string to ANSI for the kernel by **truncating each code point to
+its low byte** (CVE-2015-2552). Encoding the token's characters as code points
+that share the token's low bytes (e.g. `S`→U+0153) makes the token invisible
+to the scrubber while the kernel still receives it. ntoskrnl's option matcher
+requires word boundaries (start/space before, NUL/space after — `/` does *not*
+count), so the payload is `" TEŒTSIGNING"` → kernel sees ` TESTSIGNING`. This
+sets bit 3 of the CI flag word passed to `ci!CiInitialize`, which relaxes
+user-mode image validation. **No bootmgr, winload, or ci.dll binary is
+modified** — the compressed-bootmgr wall that blocks kernel patches is
+irrelevant for this route.
+
+## Status of the TLS modernization (secondary goal)
+
+The emulator is a test bed for getting WP 8.1 (and real Lumias) onto today's
+HTTPS internet. Verified working already:
+
+- TLS 1.2 with ECDSA certs chains to built-in or auto-updated roots
+  (letsencrypt.org, api.live.net / DigiCert G2 — the phone fetches missing
+  roots from Microsoft's live root program).
+- Automatic root update via `ctldl.windowsupdate.com` works.
+
+Remaining gap (the reason for the DLL patching): **no
+`TLS_ECDHE_RSA_WITH_AES_128/256_GCM` (0xC02F/0xC030)** in the phone's TLS
+stack, so RSA-certificate sites that only offer ECDHE-RSA-GCM fail. The plan
+(repurpose the rarely-used ECDHE-RSA-CBC table records in NCRYPTSSLP.DLL,
+patch two hardcoded suite checks in SCHANNEL.DLL, update the registry
+`Functions` lists) is documented in `docs/ENGINEERING-LOG.md` §7 ("The plan").
+With CI now defeated, this is unblocked.
+
+## Tools reference
+
+| Tool | Purpose |
+|---|---|
+| `bcd_smuggle.py` | Add/remove a smuggled `loadoptions` element in a BCD hive. `show`, `add <TOKEN> [--pos N] [--mode single\|all]`, `remove`. Writes a new hive file. |
+| `dump_bcd.py` | Dump the whole BCD hive (keys, value types, UTF-16 previews). |
+| `fat_read.py` / `fat_write.py` | Read/write a file inside a FAT16/FAT32 partition image (LFN-aware). |
+| `hive_replay.py` | Replay Win8.1 hive logs to make a dirty hive clean. |
+| `ntfs_inplace.py` | Overwrite a file inside an NTFS partition image in place. |
+| `ntfs_set_initsize.py` | Raise a file's initialized NTFS size (needed when a hive grows). |
+| `push_partition.py` | Diff two partition images and write only the changed 4 KiB ranges into a qcow2 overlay. |
+| `peimports.py` | Map a PE's import table to IAT addresses. |
+| `regread.py` | Read values from offline registry hives. |
+| `sslp_table.py` | Dump NCRYPTSSLP.DLL's 0x58-byte cipher-suite records. |
+| `vmctl.py` | QMP helper: `shot FILE.ppm`, tap/click events, for headless UI tests. |
+
+## Acknowledgements
+
+- **CVE-2015-2552** (Myriachan) — the winload loadoptions truncation flaw this
+  repo's smuggle is based on. Fixed in MS15-111 / KB3088195, i.e. *after* this
+  2014 image, so it is unpatched here.
+- **EfiGuard** (Mattiwatti) — reference for the `ImgpValidateImageHash`
+  patching method (not needed for the BCD route, kept for the kernel-patch
+  route).
+- **WPInternals** — the WP community unlock tooling that motivated this work.
+- The Linux `hid-hyperv.c` synthetic-mouse protocol, which `hv-input` mirrors.
+
+## Legal
+
+This repository contains **only original code, scripts, and documentation**.
+It contains **no Microsoft binaries and no emulator images**. The Windows
+Phone 8.1 SDK and its emulator images are Microsoft property; you must obtain
+them yourself and comply with Microsoft's license terms. The VGA BIOS in
+`firmware/` is a modified copy of QEMU's `vgabios-stdvga.bin` (see
+`qemu/README.md`); the QEMU patch is derived from QEMU (GPLv2). This project
+is intended for interoperability, security research, and preservation of
+legacy platform software. Use it on devices and images you own, and respect
+the code-integrity and licensing terms of the software you modify.

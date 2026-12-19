@@ -1,0 +1,650 @@
+diff --git a/hw/hyperv/Kconfig b/hw/hyperv/Kconfig
+index 41dd827..a638dbc 100644
+--- a/hw/hyperv/Kconfig
++++ b/hw/hyperv/Kconfig
+@@ -26,3 +26,8 @@ config HV_BALLOON
+     depends on VMBUS
+     depends on HV_BALLOON_POSSIBLE
+     depends on HV_BALLOON_SUPPORTED
++
++config HV_INPUT
++    bool
++    default y
++    depends on VMBUS
+diff --git a/hw/hyperv/hv-input.c b/hw/hyperv/hv-input.c
+new file mode 100644
+index 0000000..1637c9e
+--- /dev/null
++++ b/hw/hyperv/hv-input.c
+@@ -0,0 +1,435 @@
++/*
++ * Hyper-V synthetic HID (mouse) device, "hv-input".
++ *
++ * Speaks the VMBus synthetic HID protocol (class {cfa8b69e-5b4a-4cc0-
++ * b98b-8ba1a1f3f95a}) as implemented by the Linux hid-hyperv driver and
++ * the Windows vmbushid.sys driver, and feeds absolute pointer events from
++ * QEMU's input layer to the guest.
++ *
++ * Message flow:
++ *   guest -> host  SYNTH_HID_PROTOCOL_REQUEST (version 2.0)
++ *   host  -> guest SYNTH_HID_PROTOCOL_RESPONSE (approved)
++ *   host  -> guest SYNTH_HID_INITIAL_DEVICE_INFO (dev info, HID descriptor,
++ *                  report descriptor)
++ *   guest -> host  SYNTH_HID_INITIAL_DEVICE_INFO_ACK
++ *   host  -> guest SYNTH_HID_INPUT_REPORT ...
++ * Every message is wrapped in a pipe header (PIPE_MESSAGE_DATA).
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ * See the COPYING file in the top-level directory.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/error-report.h"
++#include "qemu/module.h"
++#include "qemu/uuid.h"
++#include "hw/hyperv/vmbus.h"
++#include "hw/hyperv/vmbus-proto.h"
++#include "hw/qdev-core.h"
++#include "hw/qdev-properties.h"
++#include "qapi/error.h"
++#include "ui/input.h"
++#include "trace.h"
++
++#define TYPE_HV_INPUT "hv-input"
++OBJECT_DECLARE_SIMPLE_TYPE(HvInput, HV_INPUT)
++
++#define HV_INPUT_CLASS_GUID    "cfa8b69e-5b4a-4cc0-b98b-8ba1a1f3f95a"
++/* instance id Hyper-V uses for its synthetic mouse */
++#define HV_INPUT_INSTANCE_GUID "58f75a6d-d949-4320-99e1-a2a2576d581c"
++
++#define SYNTHHID_VERSION_MAJOR 2
++#define SYNTHHID_VERSION_MINOR 0
++#define SYNTHHID_VERSION       ((SYNTHHID_VERSION_MAJOR << 16) | \
++                                SYNTHHID_VERSION_MINOR)
++
++enum {
++    PIPE_MESSAGE_INVALID = 0,
++    PIPE_MESSAGE_DATA = 1,
++};
++
++enum {
++    SYNTH_HID_PROTOCOL_REQUEST = 0,
++    SYNTH_HID_PROTOCOL_RESPONSE = 1,
++    SYNTH_HID_INITIAL_DEVICE_INFO = 2,
++    SYNTH_HID_INITIAL_DEVICE_INFO_ACK = 3,
++    SYNTH_HID_INPUT_REPORT = 4,
++};
++
++typedef struct QEMU_PACKED PipeHdr {
++    uint32_t type;
++    uint32_t size;              /* bytes following this header */
++} PipeHdr;
++
++typedef struct QEMU_PACKED SynthHidHdr {
++    uint32_t type;
++    uint32_t size;              /* bytes following this header */
++} SynthHidHdr;
++
++typedef struct QEMU_PACKED SynthHidProtocolResponse {
++    uint32_t version_requested;
++    uint8_t approved;
++} SynthHidProtocolResponse;
++
++typedef struct QEMU_PACKED HvInputDevInfo {
++    uint32_t size;
++    uint16_t vendor;
++    uint16_t product;
++    uint16_t version;
++    uint16_t reserved[11];
++} HvInputDevInfo;
++
++typedef struct QEMU_PACKED HidDescriptor {
++    uint8_t bLength;
++    uint8_t bDescriptorType;
++    uint16_t bcdHID;
++    uint8_t bCountryCode;
++    uint8_t bNumDescriptors;
++    uint8_t bReportDescriptorType;
++    uint16_t wReportDescriptorLength;
++} HidDescriptor;
++
++/*
++ * Absolute 3-button pointer with wheel.  Report (no report id):
++ *   byte 0: buttons (bits 0-2), byte 1-2: X, byte 3-4: Y (0..0x7fff, LE),
++ *   byte 5: wheel (relative, signed).
++ */
++static const uint8_t hv_input_report_desc[] = {
++    0x05, 0x01,             /* Usage Page (Generic Desktop) */
++    0x09, 0x02,             /* Usage (Mouse) */
++    0xa1, 0x01,             /* Collection (Application) */
++    0x09, 0x01,             /*   Usage (Pointer) */
++    0xa1, 0x00,             /*   Collection (Physical) */
++    0x05, 0x09,             /*     Usage Page (Button) */
++    0x19, 0x01,             /*     Usage Minimum (1) */
++    0x29, 0x03,             /*     Usage Maximum (3) */
++    0x15, 0x00,             /*     Logical Minimum (0) */
++    0x25, 0x01,             /*     Logical Maximum (1) */
++    0x95, 0x03,             /*     Report Count (3) */
++    0x75, 0x01,             /*     Report Size (1) */
++    0x81, 0x02,             /*     Input (Data, Variable, Absolute) */
++    0x95, 0x01,             /*     Report Count (1) */
++    0x75, 0x05,             /*     Report Size (5) */
++    0x81, 0x01,             /*     Input (Constant) */
++    0x05, 0x01,             /*     Usage Page (Generic Desktop) */
++    0x09, 0x30,             /*     Usage (X) */
++    0x09, 0x31,             /*     Usage (Y) */
++    0x15, 0x00,             /*     Logical Minimum (0) */
++    0x26, 0xff, 0x7f,       /*     Logical Maximum (32767) */
++    0x75, 0x10,             /*     Report Size (16) */
++    0x95, 0x02,             /*     Report Count (2) */
++    0x81, 0x02,             /*     Input (Data, Variable, Absolute) */
++    0x09, 0x38,             /*     Usage (Wheel) */
++    0x15, 0x81,             /*     Logical Minimum (-127) */
++    0x25, 0x7f,             /*     Logical Maximum (127) */
++    0x75, 0x08,             /*     Report Size (8) */
++    0x95, 0x01,             /*     Report Count (1) */
++    0x81, 0x06,             /*     Input (Data, Variable, Relative) */
++    0xc0,                   /*   End Collection */
++    0xc0,                   /* End Collection */
++};
++
++typedef struct QEMU_PACKED HvInputReport {
++    uint8_t buttons;
++    uint16_t x;
++    uint16_t y;
++    int8_t wheel;
++} HvInputReport;
++
++struct HvInput {
++    VMBusDevice parent;
++
++    QemuInputHandlerState *hs;
++    bool device_info_acked;
++    uint8_t buttons;
++    uint16_t x, y;
++    int8_t wheel;
++    bool dirty;
++};
++
++static VMBusChannel *hv_input_chan(HvInput *s)
++{
++    VMBusChannel *chan = vmbus_device_channel(VMBUS_DEVICE(s), 0);
++
++    return (chan && vmbus_channel_is_open(chan)) ? chan : NULL;
++}
++
++/* Send one synthhid message, wrapped in a pipe header, as an inband packet */
++static int hv_input_send(HvInput *s, uint32_t type,
++                         const void *payload, uint32_t len)
++{
++    VMBusChannel *chan = hv_input_chan(s);
++    uint32_t total = sizeof(PipeHdr) + sizeof(SynthHidHdr) + len;
++    g_autofree uint8_t *buf = NULL;
++    PipeHdr *pipe;
++    SynthHidHdr *hdr;
++    ssize_t ret;
++
++    if (!chan) {
++        return -ENODEV;
++    }
++
++    buf = g_malloc0(total);
++    pipe = (PipeHdr *)buf;
++    hdr = (SynthHidHdr *)(pipe + 1);
++    pipe->type = cpu_to_le32(PIPE_MESSAGE_DATA);
++    pipe->size = cpu_to_le32(sizeof(SynthHidHdr) + len);
++    hdr->type = cpu_to_le32(type);
++    hdr->size = cpu_to_le32(len);
++    memcpy(hdr + 1, payload, len);
++
++    ret = vmbus_channel_reserve(chan, 0, total);
++    if (ret < 0) {
++        trace_hv_input_send_fail(type, ret);
++        return ret;
++    }
++    ret = vmbus_channel_send(chan, VMBUS_PACKET_DATA_INBAND, NULL, 0,
++                             buf, total, false, 0);
++    trace_hv_input_send(type, len, ret);
++    return ret < 0 ? ret : 0;
++}
++
++static void hv_input_send_device_info(HvInput *s)
++{
++    uint32_t len = sizeof(HvInputDevInfo) + sizeof(HidDescriptor) +
++                   sizeof(hv_input_report_desc);
++    g_autofree uint8_t *buf = g_malloc0(len);
++    HvInputDevInfo *info = (HvInputDevInfo *)buf;
++    HidDescriptor *hid = (HidDescriptor *)(info + 1);
++
++    info->size = cpu_to_le32(sizeof(*info));
++    info->vendor = cpu_to_le16(0x045e);      /* Microsoft */
++    info->product = cpu_to_le16(0x0621);     /* Hyper-V synthetic mouse */
++    info->version = cpu_to_le16(0x0001);
++
++    hid->bLength = sizeof(*hid);
++    hid->bDescriptorType = 0x21;             /* HID */
++    hid->bcdHID = cpu_to_le16(0x0101);
++    hid->bCountryCode = 0;
++    hid->bNumDescriptors = 1;
++    hid->bReportDescriptorType = 0x22;       /* Report */
++    hid->wReportDescriptorLength = cpu_to_le16(sizeof(hv_input_report_desc));
++    memcpy(hid + 1, hv_input_report_desc, sizeof(hv_input_report_desc));
++
++    hv_input_send(s, SYNTH_HID_INITIAL_DEVICE_INFO, buf, len);
++}
++
++static void hv_input_send_report(HvInput *s)
++{
++    HvInputReport r = {
++        .buttons = s->buttons,
++        .x = cpu_to_le16(s->x),
++        .y = cpu_to_le16(s->y),
++        .wheel = s->wheel,
++    };
++
++    if (!s->device_info_acked || !hv_input_chan(s)) {
++        return;
++    }
++    if (hv_input_send(s, SYNTH_HID_INPUT_REPORT, &r, sizeof(r)) == 0) {
++        s->wheel = 0;
++        s->dirty = false;
++    }
++}
++
++static void hv_input_handle_msg(HvInput *s, const uint8_t *msg, uint32_t len)
++{
++    const PipeHdr *pipe = (const PipeHdr *)msg;
++    const SynthHidHdr *hdr;
++    uint32_t type, size;
++
++    if (len < sizeof(PipeHdr) + sizeof(SynthHidHdr)) {
++        trace_hv_input_bad_msg(len);
++        return;
++    }
++    if (le32_to_cpu(pipe->type) != PIPE_MESSAGE_DATA) {
++        trace_hv_input_bad_msg(le32_to_cpu(pipe->type));
++        return;
++    }
++    hdr = (const SynthHidHdr *)(pipe + 1);
++    type = le32_to_cpu(hdr->type);
++    size = le32_to_cpu(hdr->size);
++    trace_hv_input_recv(type, size);
++
++    switch (type) {
++    case SYNTH_HID_PROTOCOL_REQUEST: {
++        SynthHidProtocolResponse resp = { 0 };
++        uint32_t ver = 0;
++
++        if (len >= sizeof(*pipe) + sizeof(*hdr) + sizeof(ver)) {
++            memcpy(&ver, hdr + 1, sizeof(ver));
++            ver = le32_to_cpu(ver);
++        }
++        resp.version_requested = cpu_to_le32(ver);
++        resp.approved = (ver >> 16) == SYNTHHID_VERSION_MAJOR;
++        trace_hv_input_protocol(ver, resp.approved);
++        s->device_info_acked = false;
++        hv_input_send(s, SYNTH_HID_PROTOCOL_RESPONSE, &resp, sizeof(resp));
++        if (resp.approved) {
++            hv_input_send_device_info(s);
++        }
++        break;
++    }
++    case SYNTH_HID_INITIAL_DEVICE_INFO_ACK:
++        s->device_info_acked = true;
++        s->dirty = true;
++        hv_input_send_report(s);
++        break;
++    default:
++        /* nothing else is expected from the guest */
++        break;
++    }
++}
++
++static void hv_input_chan_notify(VMBusChannel *chan)
++{
++    HvInput *s = HV_INPUT(vmbus_channel_device(chan));
++    VMBusChanReq *req;
++
++    if (vmbus_channel_recv_start(chan)) {
++        return;
++    }
++    while ((req = vmbus_channel_recv_peek(chan, sizeof(*req)))) {
++        if (req->pkt_type == VMBUS_PACKET_DATA_INBAND) {
++            hv_input_handle_msg(s, req->msg, req->msglen);
++        }
++        if (req->need_comp &&
++            vmbus_channel_reserve(chan, 0, 0) == 0) {
++            vmbus_channel_send_completion(req, NULL, 0);
++        }
++        vmbus_free_req(req);
++        vmbus_channel_recv_pop(chan);
++    }
++    vmbus_channel_recv_done(chan);
++}
++
++static int hv_input_open_channel(VMBusChannel *chan)
++{
++    HvInput *s = HV_INPUT(vmbus_channel_device(chan));
++
++    trace_hv_input_open();
++    s->device_info_acked = false;
++    return 0;
++}
++
++static void hv_input_close_channel(VMBusChannel *chan)
++{
++    HvInput *s = HV_INPUT(vmbus_channel_device(chan));
++
++    trace_hv_input_close();
++    s->device_info_acked = false;
++}
++
++static void hv_input_event(DeviceState *dev, QemuConsole *src,
++                           InputEvent *evt)
++{
++    static const uint8_t bmap[INPUT_BUTTON__MAX] = {
++        [INPUT_BUTTON_LEFT]   = 0x01,
++        [INPUT_BUTTON_RIGHT]  = 0x02,
++        [INPUT_BUTTON_MIDDLE] = 0x04,
++    };
++    HvInput *s = HV_INPUT(dev);
++    InputMoveEvent *move;
++    InputBtnEvent *btn;
++
++    switch (evt->type) {
++    case INPUT_EVENT_KIND_ABS:
++        move = evt->u.abs.data;
++        if (move->axis == INPUT_AXIS_X) {
++            s->x = move->value;
++        } else if (move->axis == INPUT_AXIS_Y) {
++            s->y = move->value;
++        }
++        s->dirty = true;
++        break;
++    case INPUT_EVENT_KIND_BTN:
++        btn = evt->u.btn.data;
++        if (btn->button == INPUT_BUTTON_WHEEL_UP && btn->down) {
++            s->wheel++;
++        } else if (btn->button == INPUT_BUTTON_WHEEL_DOWN && btn->down) {
++            s->wheel--;
++        } else if (btn->down) {
++            s->buttons |= bmap[btn->button];
++        } else {
++            s->buttons &= ~bmap[btn->button];
++        }
++        s->dirty = true;
++        break;
++    default:
++        break;
++    }
++}
++
++static void hv_input_sync(DeviceState *dev)
++{
++    HvInput *s = HV_INPUT(dev);
++
++    if (s->dirty) {
++        hv_input_send_report(s);
++    }
++}
++
++static const QemuInputHandler hv_input_handler = {
++    .name  = "Hyper-V synthetic mouse",
++    .mask  = INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_ABS,
++    .event = hv_input_event,
++    .sync  = hv_input_sync,
++};
++
++static void hv_input_realize(VMBusDevice *vdev, Error **errp)
++{
++    HvInput *s = HV_INPUT(vdev);
++
++    s->hs = qemu_input_handler_register(DEVICE(vdev), &hv_input_handler);
++    qemu_input_handler_activate(s->hs);
++}
++
++static void hv_input_unrealize(VMBusDevice *vdev)
++{
++    HvInput *s = HV_INPUT(vdev);
++
++    qemu_input_handler_unregister(s->hs);
++}
++
++static void hv_input_reset(VMBusDevice *vdev)
++{
++    HvInput *s = HV_INPUT(vdev);
++
++    s->device_info_acked = false;
++    s->buttons = 0;
++    s->wheel = 0;
++    s->dirty = false;
++}
++
++static void hv_input_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    VMBusDeviceClass *vdc = VMBUS_DEVICE_CLASS(klass);
++
++    qemu_uuid_parse(HV_INPUT_CLASS_GUID, &vdc->classid);
++    qemu_uuid_parse(HV_INPUT_INSTANCE_GUID, &vdc->instanceid);
++    vdc->channel_flags = VMBUS_CHANNEL_NAMED_PIPE_MODE;
++    vdc->pipe_mode = VMBUS_PIPE_TYPE_MESSAGE;
++    vdc->vmdev_realize = hv_input_realize;
++    vdc->vmdev_unrealize = hv_input_unrealize;
++    vdc->vmdev_reset = hv_input_reset;
++    vdc->open_channel = hv_input_open_channel;
++    vdc->close_channel = hv_input_close_channel;
++    vdc->chan_notify_cb = hv_input_chan_notify;
++    dc->desc = "Hyper-V synthetic HID mouse (absolute pointer)";
++    set_bit(DEVICE_CATEGORY_INPUT, dc->categories);
++}
++
++static const TypeInfo hv_input_type_info = {
++    .name          = TYPE_HV_INPUT,
++    .parent        = TYPE_VMBUS_DEVICE,
++    .instance_size = sizeof(HvInput),
++    .class_init    = hv_input_class_init,
++};
++
++static void hv_input_register_types(void)
++{
++    type_register_static(&hv_input_type_info);
++}
++
++type_init(hv_input_register_types)
+diff --git a/hw/hyperv/meson.build b/hw/hyperv/meson.build
+index d3d2668..e00f071 100644
+--- a/hw/hyperv/meson.build
++++ b/hw/hyperv/meson.build
+@@ -3,3 +3,4 @@ specific_ss.add(when: 'CONFIG_HYPERV_TESTDEV', if_true: files('hyperv_testdev.c'
+ specific_ss.add(when: 'CONFIG_VMBUS', if_true: files('vmbus.c'))
+ specific_ss.add(when: 'CONFIG_SYNDBG', if_true: files('syndbg.c'))
+ specific_ss.add(when: 'CONFIG_HV_BALLOON', if_true: files('hv-balloon.c', 'hv-balloon-page_range_tree.c', 'hv-balloon-our_range_memslots.c'), if_false: files('hv-balloon-stub.c'))
++specific_ss.add(when: 'CONFIG_HV_INPUT', if_true: files('hv-input.c'))
+diff --git a/hw/hyperv/trace-events b/hw/hyperv/trace-events
+index 7963c21..1612e38 100644
+--- a/hw/hyperv/trace-events
++++ b/hw/hyperv/trace-events
+@@ -34,3 +34,12 @@ hv_balloon_remove_response_common(uint64_t countcommon, uint64_t startcommon, ui
+ hv_balloon_remove_response_remainder(uint64_t count, uint64_t start, unsigned int both) "remove response remaining range %"PRIu64" @ 0x%"PRIx64", both %u"
+ hv_balloon_map_slot(unsigned int idx, unsigned int total_slots, uint64_t offset) "mapping memslot %u / %u @ 0x%"PRIx64
+ hv_balloon_unmap_slot(unsigned int idx, unsigned int total_slots, uint64_t offset) "unmapping memslot %u / %u @ 0x%"PRIx64
++
++# hv-input.c
++hv_input_open(void) ""
++hv_input_close(void) ""
++hv_input_recv(uint32_t type, uint32_t size) "synthhid type %u size %u"
++hv_input_protocol(uint32_t version, int approved) "guest version 0x%08x approved %d"
++hv_input_send(uint32_t type, uint32_t len, long ret) "synthhid type %u payload %u ret %ld"
++hv_input_send_fail(uint32_t type, long ret) "synthhid type %u reserve failed %ld"
++hv_input_bad_msg(uint32_t v) "unexpected message 0x%x"
+diff --git a/hw/hyperv/vmbus.c b/hw/hyperv/vmbus.c
+index 12a7dc4..92d28e7 100644
+--- a/hw/hyperv/vmbus.c
++++ b/hw/hyperv/vmbus.c
+@@ -1735,6 +1735,10 @@ static void send_offer(VMBus *vmbus)
+ 
+             memcpy(msg.type_uuid, &classid, sizeof(classid));
+             memcpy(msg.instance_uuid, &instanceid, sizeof(instanceid));
++            if (vdc->channel_flags & VMBUS_CHANNEL_NAMED_PIPE_MODE) {
++                uint32_t pipe_mode = cpu_to_le32(vdc->pipe_mode);
++                memcpy(msg.user_data, &pipe_mode, sizeof(pipe_mode));
++            }
+ 
+             trace_vmbus_send_offer(chan->id, chan->dev);
+ 
+diff --git a/hw/net/tulip.c b/hw/net/tulip.c
+index a0646bb..c5ea4d5 100644
+--- a/hw/net/tulip.c
++++ b/hw/net/tulip.c
+@@ -944,11 +944,55 @@ static const uint8_t eeprom_default[128] = {
+     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+ };
+ 
++/*
++ * DEC 21140 variant, as emulated by Hyper-V's legacy network adapter
++ * (PCI 1011:0009, subsystem 0A00:2114, rev 0x20).  The Windows "dc21x4vm"
++ * driver binds only to these IDs.  The SROM keeps the same layout as the
++ * 21143 default, but the subsystem IDs at offset 0 match the PCI config
++ * space and the info leaf uses the 21140 format: connection type, GP
++ * control byte, block count, then an extended type 1 (MII PHY) block.
++ */
++#define TULIP_21140_SUBSYS_VENDOR  0x0a00
++#define TULIP_21140_SUBSYS_ID      0x2114
++#define TULIP_21140_REVISION       0x20
++
++static const uint8_t eeprom_21140_leaf[] = {
++    0x00, 0x08,             /* selected connection type: autosense/MII */
++    0x00,                   /* GP control (CSR12 direction bits) */
++    0x01,                   /* block count */
++    0x8c,                   /* extended block, 12 bytes follow */
++    0x01,                   /* type 1: MII PHY (21140) */
++    0x00,                   /* PHY number */
++    0x00,                   /* GP sequence length */
++    0x00,                   /* reset sequence length */
++    0x00, 0x78,             /* media capabilities */
++    0xe0, 0x01,             /* NWay advertisement */
++    0x00, 0x50,             /* full-duplex bitmap */
++    0x00, 0x18,             /* TTM bitmap */
++};
++
++static bool tulip_is_21140(TULIPState *s)
++{
++    return PCI_DEVICE_GET_CLASS(&s->dev)->device_id == PCI_DEVICE_ID_DEC_21140;
++}
++
+ static void tulip_fill_eeprom(TULIPState *s)
+ {
+     uint16_t *eeprom = eeprom93xx_data(s->eeprom);
+     memcpy(eeprom, eeprom_default, 128);
+ 
++    if (tulip_is_21140(s)) {
++        uint8_t *b = (uint8_t *)eeprom;
++        /* subsystem vendor / subsystem id, little endian */
++        b[0] = TULIP_21140_SUBSYS_VENDOR & 0xff;
++        b[1] = TULIP_21140_SUBSYS_VENDOR >> 8;
++        b[2] = TULIP_21140_SUBSYS_ID & 0xff;
++        b[3] = TULIP_21140_SUBSYS_ID >> 8;
++        /* info leaf at offset b[27] (0x1e): replace the 21143 leaf */
++        memset(&b[0x1e], 0, 0x20);
++        memcpy(&b[0x1e], eeprom_21140_leaf, sizeof(eeprom_21140_leaf));
++    }
++
+     /* patch in our mac address */
+     eeprom[10] = cpu_to_le16(s->c.macaddr.a[0] | (s->c.macaddr.a[1] << 8));
+     eeprom[11] = cpu_to_le16(s->c.macaddr.a[2] | (s->c.macaddr.a[3] << 8));
+@@ -964,6 +1008,15 @@ static void pci_tulip_realize(PCIDevice *pci_dev, Error **errp)
+ 
+     pci_conf = s->dev.config;
+     pci_conf[PCI_INTERRUPT_PIN] = 1; /* interrupt pin A */
++    if (tulip_is_21140(s)) {
++        pci_conf[PCI_REVISION_ID] = TULIP_21140_REVISION;
++        /*
++         * Hyper-V / Virtual PC legacy network adapter marker: Microsoft's
++         * dc21x4vm.sys refuses to initialize unless config dword 0x7c reads
++         * 0xdeaddeed (checked when its vpcext probe faults, as under KVM).
++         */
++        pci_set_long(pci_conf + 0x7c, 0xdeaddeed);
++    }
+ 
+     qemu_macaddr_default_if_unset(&s->c.macaddr);
+ 
+@@ -1041,9 +1094,28 @@ static const TypeInfo tulip_info = {
+     },
+ };
+ 
++static void tulip_21140_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    k->device_id = PCI_DEVICE_ID_DEC_21140;
++    k->subsystem_vendor_id = TULIP_21140_SUBSYS_VENDOR;
++    k->subsystem_id = TULIP_21140_SUBSYS_ID;
++    k->revision = TULIP_21140_REVISION;
++    dc->desc = "DEC 21140 Tulip (Hyper-V legacy NIC IDs)";
++}
++
++static const TypeInfo tulip_21140_info = {
++    .name          = TYPE_TULIP_21140,
++    .parent        = TYPE_TULIP,
++    .class_init    = tulip_21140_class_init,
++};
++
+ static void tulip_register_types(void)
+ {
+     type_register_static(&tulip_info);
++    type_register_static(&tulip_21140_info);
+ }
+ 
+ type_init(tulip_register_types)
+diff --git a/hw/net/tulip.h b/hw/net/tulip.h
+index ffd1f88..c1fae2d 100644
+--- a/hw/net/tulip.h
++++ b/hw/net/tulip.h
+@@ -6,6 +6,7 @@
+ #include "qom/object.h"
+ 
+ #define TYPE_TULIP "tulip"
++#define TYPE_TULIP_21140 "tulip-21140"
+ OBJECT_DECLARE_SIMPLE_TYPE(TULIPState, TULIP)
+ 
+ #define CSR(_x) ((_x) << 3)
+diff --git a/include/hw/hyperv/vmbus-proto.h b/include/hw/hyperv/vmbus-proto.h
+index 4628d3b..579a790 100644
+--- a/include/hw/hyperv/vmbus-proto.h
++++ b/include/hw/hyperv/vmbus-proto.h
+@@ -71,6 +71,8 @@
+ #define VMBUS_CHANNEL_SERVER_SUPPORTS_TRANSFER_PAGES  0x2
+ #define VMBUS_CHANNEL_SERVER_SUPPORTS_GPADLS          0x4
+ #define VMBUS_CHANNEL_NAMED_PIPE_MODE                 0x10
++#define VMBUS_PIPE_TYPE_BYTE                          0x0
++#define VMBUS_PIPE_TYPE_MESSAGE                       0x4
+ #define VMBUS_CHANNEL_LOOPBACK_OFFER                  0x100
+ #define VMBUS_CHANNEL_PARENT_OFFER                    0x200
+ #define VMBUS_CHANNEL_REQUEST_MONITORED_NOTIFICATION  0x400
+diff --git a/include/hw/hyperv/vmbus.h b/include/hw/hyperv/vmbus.h
+index 06b948b..0cc5d5a 100644
+--- a/include/hw/hyperv/vmbus.h
++++ b/include/hw/hyperv/vmbus.h
+@@ -50,6 +50,8 @@ struct VMBusDeviceClass {
+     QemuUUID instanceid;     /* Fixed UUID for singleton devices */
+     uint16_t channel_flags;
+     uint16_t mmio_size_mb;
++    /* with VMBUS_CHANNEL_NAMED_PIPE_MODE: pipe type put in offer user_data */
++    uint32_t pipe_mode;
+ 
+     /* Extensions to standard device callbacks */
+     void (*vmdev_realize)(VMBusDevice *vdev, Error **errp);
+diff --git a/include/hw/pci/pci_ids.h b/include/hw/pci/pci_ids.h
+index 33e2898..fac3cca 100644
+--- a/include/hw/pci/pci_ids.h
++++ b/include/hw/pci/pci_ids.h
+@@ -169,6 +169,7 @@
+ #define PCI_DEVICE_ID_LSI_SAS0079        0x0079
+ 
+ #define PCI_VENDOR_ID_DEC                0x1011
++#define PCI_DEVICE_ID_DEC_21140          0x0009
+ #define PCI_DEVICE_ID_DEC_21143          0x0019
+ 
+ #define PCI_VENDOR_ID_CIRRUS             0x1013

@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+work/
+*.qcow2
+*.vhd
+*.img
