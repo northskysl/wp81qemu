@@ -39,7 +39,10 @@ never written to. No Hyper-V, no nested virtualization, no Windows host.
 - **Code integrity defeated with a BCD edit only** (no bootmgr/winload/ci.dll
   binary patching): smuggle `TESTSIGNING` past winload's option scrubber using
   the CVE-2015-2552 UTF-16→ANSI low-byte truncation flaw. Verified: a modified
-  (effectively unsigned) system DLL loads and the system stays stable.
+  (effectively unsigned) system DLL loads and the system stays stable. A full
+  boot-chain *binary* unlock (for modified kernel images) was also solved and
+  proven — decompressing/repatching the compressed bootmgr — but the shipped
+  image uses the simpler BCD route.
 - **Modern TLS added to the phone's own stack: ECDHE-RSA-AES-GCM.** Stock WP 8.1
   has no `TLS_ECDHE_RSA_WITH_AES_128/256_GCM` (0xC02F/0xC030) — the suite most
   RSA-certificate sites prefer. Patched `NCRYPTSSLP.DLL` + `SCHANNEL.DLL` +
@@ -60,6 +63,8 @@ tools/
   bcd_smuggle.py           add/remove a smuggled BCD loadoptions element (CVE-2015-2552)
   dump_bcd.py              dump BCD hive structure
   fat_read.py / fat_write.py        read/write files in the FAT EFIESP partition image
+  fat_replace.py           replace a FAT root file (e.g. \BOOTMGR), growing/shrinking its chain
+  xca_huff_decompress.py / xca_huff_compress.py  unpack/repack the LZXPRESS-Huffman bootmgr payload
   hive_replay.py           replay Win8.1 .LOG1/.LOG2 hive logs (dirty-hive fix)
   ntfs_inplace.py          replace a file inside an NTFS partition image in place
   ntfs_set_initsize.py     raise a file's initialized size in NTFS (for hive growth)
@@ -171,8 +176,9 @@ requires word boundaries (start/space before, NUL/space after — `/` does *not*
 count), so the payload is `" TEŒTSIGNING"` → kernel sees ` TESTSIGNING`. This
 sets bit 3 of the CI flag word passed to `ci!CiInitialize`, which relaxes
 user-mode image validation. **No bootmgr, winload, or ci.dll binary is
-modified** — the compressed-bootmgr wall that blocks kernel patches is
-irrelevant for this route.
+modified** for this route, so the compressed-bootmgr wall is irrelevant here.
+(That wall — defeating kernel-image validation by binary-patching the boot
+chain — was solved separately; see the engineering log, §3 "Breaking the wall".)
 
 ## Status of the TLS modernization (secondary goal)
 
@@ -206,6 +212,8 @@ reverse-engineering path are in `docs/ENGINEERING-LOG.md` §7.
 | `bcd_smuggle.py` | Add/remove a smuggled `loadoptions` element in a BCD hive. `show`, `add <TOKEN> [--pos N] [--mode single\|all]`, `remove`. Writes a new hive file. |
 | `dump_bcd.py` | Dump the whole BCD hive (keys, value types, UTF-16 previews). |
 | `fat_read.py` / `fat_write.py` | Read/write a file inside a FAT16/FAT32 partition image (LFN-aware). |
+| `fat_replace.py` | Replace a file's contents in a FAT16 image, including FAT **root** files like `\BOOTMGR` that `fat_write.py` silently skips (grows/shrinks the cluster chain). |
+| `xca_huff_decompress.py` / `xca_huff_compress.py` | Unpack / repack the LZXPRESS-Huffman ([MS-XCA]) `bootmgr.exe` payload, for the boot-chain binary unlock (§3). The compressor is match-capable so the repacked payload fits the original compressed size. |
 | `hive_replay.py` | Replay Win8.1 hive logs to make a dirty hive clean. |
 | `ntfs_inplace.py` | Overwrite a file inside an NTFS partition image in place. |
 | `ntfs_set_initsize.py` | Raise a file's initialized NTFS size (needed when a hive grows). |

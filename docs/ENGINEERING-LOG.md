@@ -23,8 +23,9 @@ sites again.
 **Status.** The image boots to the Start screen with accurate touch (`hv-input`,
 a VMBus synthetic HID device), a 480×800 portrait display (patched VGA BIOS),
 and working networking (`tulip-21140` with the Hyper-V marker). **Code
-integrity is defeated with a BCD edit only** (smuggled `TESTSIGNING`, see §6),
-so modified system DLLs load. The functional TLS patch (adding
+integrity is defeated with a BCD edit only** (smuggled `TESTSIGNING`, see §3),
+so modified system DLLs load (a full boot-chain binary unlock for modified
+*kernel* images is also proven — §3 "Breaking the wall"). The functional TLS patch (adding
 `TLS_ECDHE_RSA_WITH_AES_128/256_GCM`, 0xC02F/0xC030) is **done and proven
 end to end** — the phone now offers, negotiates, and completes those suites
 (§7).
@@ -91,9 +92,11 @@ firmware → bootmgr → mobilestartup.exe → winload.exe → ntoskrnl/ci.dll �
 Each link was probed with a harmless one-byte patch and observing boot:
 
 - **bootmgr** — modified → still boots. The firmware does not verify it (legacy
-  BIOS), and it does not self-verify. **However its code is compressed** (only a
-  `.rsrc` section is readable in-file), so its `ImgpValidateImageHash` cannot be
-  patched statically. This is the "wall" for the binary-patch route.
+  BIOS), and it does not self-verify. **However its real code is compressed**
+  (only a `.rsrc` section is readable in-file), so its `ImgpValidateImageHash`
+  cannot be patched *statically*. This was the "wall" for the binary-patch
+  route — later broken through by decompressing and repacking the payload
+  (see "Breaking the wall", below).
 - **mobilestartup.exe** — modified → "Preparing Automatic Repair". Verified by
   bootmgr. Uncompressed x86 PE on the FAT partition.
 - **winload.exe** — modified → black hang (no boot). Verified by the launcher.
@@ -202,6 +205,64 @@ That single corrupted *name* broke TLS site loading and destabilized the system
 (spontaneous reboots) even though CI happily loaded the image under TESTSIGNING.
 **Lesson: NCRYPTSSLP.DLL's suite-name strings are live data — never corrupt
 them, and recompute PE checksums properly in the real patch.**
+
+### Breaking the wall: the full boot-chain binary unlock
+
+The BCD smuggle defeats **user-mode** CI only — which is all the TLS work needs,
+since `NCRYPTSSLP.DLL` / `SCHANNEL.DLL` are user-mode images loaded by lsass. For
+completeness the harder route was also solved: a **binary unlock of the whole
+boot chain**, so that a modified *kernel* image (`winload.exe`, `ntoskrnl.exe`,
+`ci.dll`) loads. This matters because **no BCD flag relaxes winload's load-time
+validation of the kernel** on this build — the only way to load a modified
+kernel/ci.dll is to patch the chain's own validation, stage by stage. This route
+is not used by the shipped keeper (the smuggle is cleaner), but it is proven and
+its tooling is included.
+
+**The decompression wall, solved.** `\BOOTMGR` (FAT root of partition 1) is a
+16-bit stub + a resource-only PE + the real `bootmgr.exe` stored as an
+**LZXPRESS-Huffman ([MS-XCA])** blob. A `BMXH` descriptor at file `0x68a0` gives
+the compressed length (`0x68a4`) and decompressed length (`0x68a8`); the payload
+starts at `0x88b0`. `tools/xca_huff_decompress.py` unpacks it to a clean x86 PE;
+`tools/xca_huff_compress.py` repacks it. The compressor is deliberately
+**match-capable** so the result fits back inside the original compressed size —
+the boot stub's load buffer is fixed, and a literals-only stream inflates the
+file and fails to boot.
+
+**The two-part patch, applied at each stage.** Both parts are required:
+
+1. **`ImgpFilterValidationFailure` → `STATUS_SUCCESS`.** This function decides
+   whether a validation failure is fatal; returning 0 makes every hash/signature
+   failure non-fatal (the image loads anyway), and it is only called *on*
+   failure, so valid images are unaffected. Locate it by the UTF-16 string
+   `"*** Windows is unable to verify the signature of … the file %s."` and the
+   enclosing function (early `cmp esi, 0xC0000428` = `STATUS_INVALID_IMAGE_HASH`,
+   `ret 4`); it is x86 fastcall, so patch the entry to
+   `33 c0 c2 04 00` (`xor eax,eax; ret 4`).
+   - bootmgr.exe (decompressed): entry @ file `0x19d5a`.
+   - winload.exe: entry @ file `0x360fd`.
+2. **Recompute the PE `OptionalHeader.CheckSum`** — the real blocker. Each stage
+   validates the next (and itself) by the PE checksum, reported as
+   `STATUS_IMAGE_CHECKSUM_MISMATCH` (`0xC0000221`, "the file header checksum does
+   not match"); this is a *separate* gate that `ImgpFilterValidationFailure` does
+   not cover. Use the standard imagehlp algorithm (16-bit word sum with carry
+   fold, skipping the 4-byte CheckSum field, plus the file length). CheckSum is
+   at PE-header + `0x58`.
+
+   For `ntoskrnl.exe` the kernel page-hash check is three sites
+   (`28 04 00 c0` → `00 00 00 00`) plus the same PE-checksum recompute.
+
+**Deploy.** For bootmgr: patch `0x19d5a`, recompute its CheckSum, recompress,
+write the new `BMXH` compressed length, splice the stub + payload back to the
+original file size, and write `\BOOTMGR` with `tools/fat_replace.py`
+(`tools/fat_write.py` silently no-ops on FAT *root* files), then push partition 1
+with `tools/push_partition.py`. For winload/ntoskrnl (on the MainOS NTFS):
+patch + recompute CheckSum and write the bytes in place by runlist
+(`tools/ntfs_inplace.py`); a dirty overlay's directory index may be unusable, so
+locate files by a flat MFT scan rather than through ntfs-3g.
+
+**Proven.** A patched bootmgr → patched winload → patched ntoskrnl stack boots
+to the Start screen, stable, with lsass alive, and the three kernel page-hash
+sites confirmed live in RAM — i.e. a modified kernel image loads and runs.
 
 ### Relevance to real devices
 
@@ -481,7 +542,7 @@ proof above therefore drives a stable OS schannel client, not IE.
 
 The deliverable overlay carries the two patched DLLs, the SCHANNEL gate patches,
 and the registry changes (the `Functions` lists, the provider registration, and
-the per-suite subkeys), on top of the BCD `TESTSIGNING` smuggle (§6) that lets
+the per-suite subkeys), on top of the BCD `TESTSIGNING` smuggle (§3) that lets
 the modified DLLs load. It offers, negotiates, and completes 0xC02F/0xC030
 against real trusted-certificate sites, and does **not** include the test CA or
 the revocation-disable (test scaffolding only).
@@ -539,11 +600,13 @@ modified EFIESP back with `push_partition.py ... 1`.
   low-byte truncation flaw this repo's smuggle is based on. Advisory:
   seclists.org/bugtraq/2015/Oct/70.
 - **EfiGuard** (github.com/Mattiwatti/EfiGuard) — reference for the
-  `ImgpValidateImageHash` → `xor eax,eax; ret` patching method (not needed for
-  the BCD route; kept in case a *kernel* patch is ever required). Locates the
-  function via the `mov REG32, 0xC0000221` (STATUS_IMAGE_CHECKSUM_MISMATCH) +
-  `and REG32, 0xFFFFFFD7` constants; `ImgpFilterValidationFailure` via the string
-  "*** Windows is unable to verify the signature of".
+  boot-chain validation-patch method. Not needed for the shipped (BCD) route,
+  but it informed the full binary unlock implemented in §3: locate
+  `ImgpValidateImageHash` via the `0xC0000221` (STATUS_IMAGE_CHECKSUM_MISMATCH)
+  constant and `ImgpFilterValidationFailure` via the string "*** Windows is
+  unable to verify the signature of". (EfiGuard's x64 `and reg, 0xFFFFFFD7` mask
+  is x64-only; on x86 the `0xC0000221`/`0xC0000428` status constants are the
+  locators, and the patch must respect the `__stdcall`/`ret 4` stack cleanup.)
 - **WPInternals** — the WP community unlock tooling (ARM-focused; byte patterns
   don't transfer to x86) that motivated this work.
 - Linux `drivers/hid/hid-hyperv.c` — the synthetic-mouse protocol `hv-input`
