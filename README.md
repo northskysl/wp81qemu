@@ -142,19 +142,45 @@ Reboot. The kernel now receives ` TESTSIGNING` on its command line and
 > `NOINTEGRITYCHECKS` is not parsed by this kernel at all. Details in
 > `docs/ENGINEERING-LOG.md` §3 ("The solution: BCD-only TESTSIGNING smuggle").
 
-### Replacing a system DLL (the TLS work)
+### Adding the ECDHE-RSA-GCM suites (the TLS work, end to end)
+
+The full fix is three parts — two patched DLLs **and** a registry edit. All
+three targets live inside the MainOS partition, so extract it once, edit the
+three files in place, and push the partition back in one shot. Every patch is
+size-stable (the DLL patches are surgical / code-cave; the hive edit is a
+same-length rename), so `ntfs_inplace.py` can overwrite each file without
+resizing, and no `ntfs_set_initsize.py` step is needed.
 
 ```bash
 # extract MainOS (MBR partition 5, start sector 88193)
 qemu-img dd -f qcow2 -O raw if=test.qcow2 of=mainos.img bs=512 skip=88193 count=5022840
+cp mainos.img mainos.orig.img            # keep an unmodified copy for the diff-push
 
-# swap in a patched DLL (keep a copy of the original first!)
-cp mainos.img mainos.orig.img
-python3 tools/ntfs_inplace.py mainos.img /Windows/system32/NCRYPTSSLP.DLL patched.DLL
+# 1. carve out the three originals so we can patch copies of them
+ntfscat mainos.img /Windows/system32/NCRYPTSSLP.DLL        > NCRYPTSSLP.orig.DLL
+ntfscat mainos.img /Windows/system32/SCHANNEL.DLL          > SCHANNEL.orig.DLL
+ntfscat mainos.img /Windows/system32/config/SYSTEM         > SYSTEM.orig
 
-# push the changed ranges back
+# 2. produce the three patched files (each recomputes its own PE checksum / hive seq)
+python3 tools/patch_ncryptsslp.py NCRYPTSSLP.orig.DLL NCRYPTSSLP.DLL   # repurpose CBC records
+python3 tools/patch_schannel.py   SCHANNEL.orig.DLL   SCHANNEL.DLL     # retarget suite-ID gates
+python3 tools/patch_sysreg.py     SYSTEM.orig         SYSTEM           # register names so it OFFERS
+
+# 3. write all three back into MainOS in place
+python3 tools/ntfs_inplace.py mainos.img /Windows/system32/NCRYPTSSLP.DLL    NCRYPTSSLP.DLL
+python3 tools/ntfs_inplace.py mainos.img /Windows/system32/SCHANNEL.DLL      SCHANNEL.DLL
+python3 tools/ntfs_inplace.py mainos.img /Windows/system32/config/SYSTEM     SYSTEM
+
+# 4. push only the changed ranges back into the overlay
 python3 tools/push_partition.py mainos.orig.img mainos.img test.qcow2 88193
 ```
+
+Sanity-check the registry edit before (or after) pushing with
+`python3 tools/patch_sysreg.py --check SYSTEM`, which reports the current
+ECDHE-RSA GCM/CBC state of the hive.
+
+To patch just one DLL (e.g. a quick NCRYPTSSLP-only experiment), run only that
+file's steps 1–3 and the same step 4.
 
 > ⚠️ **Every byte is live.** An early "harmless" test patch corrupted one
 > character of a cipher-suite *name* string in NCRYPTSSLP.DLL; CI happily
