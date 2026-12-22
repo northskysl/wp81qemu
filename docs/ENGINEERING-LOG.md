@@ -537,28 +537,35 @@ current public roots). So the GCM **record layer** is proven end to end via the
 local server; against arbitrary public sites only offer + negotiate is
 demonstrated, not completion.
 
-### A note on the test client: IE Mobile declines GCM at the app level
+### A note on the test client: IE Mobile rejects the *certificate*, not the cipher
 
 Internet Explorer Mobile on this image is **not** the client that completes the
-handshake above — and not because the patch destabilizes it. IE negotiates far
-enough to receive the **entire** c030 server flight (ServerHello / Certificate /
-ServerKeyExchange / ServerHelloDone), then tears the socket down with a bare
-`RST` and **no TLS alert**, before ClientKeyExchange. That rules out a
-certificate rejection (schannel would send a fatal `bad_certificate` alert first)
-and rules out instability: a single-boot A/B settles it. In one boot, to the
-**same** server with the **same** trusted certificate and the **same** negotiated
-0xC030, IE's connection RST'd before ClientKeyExchange while the OS's background
-schannel client sent ClientKeyExchange and completed the full handshake. The
-frame-level signature is identical whether the server presents the local test
-certificate or a real DigiCert chain.
+handshake above — and the reason is certificate validation, **not** the cipher
+and **not** the GCM patch. IE negotiates far enough to receive the **entire**
+server flight (ServerHello / Certificate / ServerKeyExchange / ServerHelloDone),
+then tears the socket down with a bare `RST` and **no TLS alert**, before
+ClientKeyExchange. Two controls isolate the cause:
 
-The conclusion: IE Mobile's own HTTP/TLS layer (its wininet/urlmon-equivalent
-cipher policy) **declines to finish an ECDHE-RSA-GCM handshake** regardless of
-what schannel offers — an application-level policy, independent of the patched
-stack and of certificate trust. The GCM stack itself is fully capable, so the
-proof above drives the OS schannel client. (Separately, IE's UI also self-closes
-a few seconds after launch under this QEMU build — a distinct, unrelated quirk
-that is not the cause of the handshake teardown.)
+- **Same-boot A/B (client).** In one boot, to the **same** server with the
+  **same** certificate and the **same** negotiated 0xC030, IE's connection RST'd
+  before ClientKeyExchange while the OS's background schannel client sent
+  ClientKeyExchange and completed the full handshake. So the teardown is
+  per-client, not a property of the stack or the server.
+- **Cipher swap (same cert).** Re-running with the server restricted to a plain
+  **CBC** suite (0xC014, `ECDHE-RSA-AES256-SHA`) instead of GCM, IE still RST'd
+  before ClientKeyExchange. So the teardown is **cipher-independent** — it is not
+  about GCM at all.
+
+What is left is the certificate: IE applies stricter chain validation than the
+lenient OS background client and rejects the self-signed test CA (the frame-level
+signature is identical for the local test certificate and for a real modern
+DigiCert chain, which this 2014 root store also does not trust). IE closes at a
+layer above schannel, which is why there is no `bad_certificate` alert. The
+upshot: **IE has no problem with the GCM suites** — given a certificate it
+trusts it would complete 0xC030 like any browser; proving the GCM record layer
+therefore uses the OS schannel client, whose validation our test CA satisfies.
+(Separately, IE's UI self-closes a few seconds after launch under this QEMU
+build — a distinct, unrelated quirk that is not the cause of the teardown.)
 
 ### The keeper overlay
 
