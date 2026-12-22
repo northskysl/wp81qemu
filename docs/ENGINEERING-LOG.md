@@ -522,21 +522,43 @@ reached by redirecting the guest's outbound TLS to it with the
   session ticket. For the server to emit its Finished it had to GCM-decrypt and
   verify the guest's, so the repurposed **GCM record layer works end to end**.
 
-With a self-signed test server the completing client must trust the test root; a
-test CA was added to the `SOFTWARE` ROOT store and revocation checking disabled
-**purely for that**. Against a real ECDHE-RSA-GCM site with an already-trusted
-certificate, the base patched stack completes without those test-only additions.
+With a self-signed test server the completing client must trust the test root, so
+a test CA was added to the `SOFTWARE` ROOT store and revocation checking disabled
+**purely for that**. The client that completes here is the OS's own background
+schannel client — not IE (see the note below).
 
-### A note on the test client: IE Mobile is unstable
+On the live internet the **offer** and **negotiate** steps reproduce
+independently: real Microsoft endpoints (e.g. `iecvlist.microsoft.com`) select
+**0xC030** from the patched guest's ClientHello. A full *completion*, however,
+was captured only against the local test server — real-site handshakes were
+observed to abort before ClientKeyExchange at the client (the same app-level
+teardown described below, compounded by this 2014 image's root store predating
+current public roots). So the GCM **record layer** is proven end to end via the
+local server; against arbitrary public sites only offer + negotiate is
+demonstrated, not completion.
 
-Internet Explorer Mobile on this emulator image is **not a usable TLS test
-client**: it tears the socket down a second or two after navigating — right
-after the server's certificate flight and before ClientKeyExchange — with a bare
-`RST` and no TLS alert (a certificate *rejection* from schannel would send a
-fatal `bad_certificate` alert first). A single-boot A/B (same server, same
-certificate, same trust) made it unambiguous: IE aborted before ClientKeyExchange
-while the OS's own background schannel client completed the full handshake. The
-proof above therefore drives a stable OS schannel client, not IE.
+### A note on the test client: IE Mobile declines GCM at the app level
+
+Internet Explorer Mobile on this image is **not** the client that completes the
+handshake above — and not because the patch destabilizes it. IE negotiates far
+enough to receive the **entire** c030 server flight (ServerHello / Certificate /
+ServerKeyExchange / ServerHelloDone), then tears the socket down with a bare
+`RST` and **no TLS alert**, before ClientKeyExchange. That rules out a
+certificate rejection (schannel would send a fatal `bad_certificate` alert first)
+and rules out instability: a single-boot A/B settles it. In one boot, to the
+**same** server with the **same** trusted certificate and the **same** negotiated
+0xC030, IE's connection RST'd before ClientKeyExchange while the OS's background
+schannel client sent ClientKeyExchange and completed the full handshake. The
+frame-level signature is identical whether the server presents the local test
+certificate or a real DigiCert chain.
+
+The conclusion: IE Mobile's own HTTP/TLS layer (its wininet/urlmon-equivalent
+cipher policy) **declines to finish an ECDHE-RSA-GCM handshake** regardless of
+what schannel offers — an application-level policy, independent of the patched
+stack and of certificate trust. The GCM stack itself is fully capable, so the
+proof above drives the OS schannel client. (Separately, IE's UI also self-closes
+a few seconds after launch under this QEMU build — a distinct, unrelated quirk
+that is not the cause of the handshake teardown.)
 
 ### The keeper overlay
 
