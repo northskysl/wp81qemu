@@ -530,44 +530,64 @@ schannel client — not IE (see the note below).
 On the live internet the **offer** and **negotiate** steps reproduce
 independently: real Microsoft endpoints (e.g. `iecvlist.microsoft.com`) select
 **0xC030** from the patched guest's ClientHello. A full *completion* was captured
-against a non-pinned endpoint (see the next note) — against real `microsoft.com`
-sites completion is blocked by certificate pinning plus this 2014 image's root
-store predating current public roots, so those were only ever taken through
-offer + negotiate here.
+against a real endpoint reached through `connect_hook` (see the next note) —
+against real `microsoft.com` sites with their live certificates completion is
+blocked by this 2014 image's root store predating current public roots (the chain
+does not validate), so those were only ever taken through offer + negotiate here.
 
-### Why `microsoft.com` won't complete: certificate pinning, not the cipher or IE
+### Why IE won't complete: client-side certificate validation, not the cipher
 
 Several intermediate readings of the failing handshakes — "IE is unstable", "IE
-refuses GCM", "it's a certificate-revocation setting" — were all wrong. The real
-cause is **certificate pinning on `microsoft.com`**, enforced OS-wide, and one
-controlled test isolates it. With a single test-CA certificate whose SAN covers
-**both** `discoveryservice.windowsphone.com` **and** `iecvlist.microsoft.com`, in
-the same boot, same ROOT-store trust, same revocation settings, same negotiated
-0xC030:
+refuses GCM", "it's a certificate-revocation setting", and (wrongly) "it's
+`microsoft.com` certificate pinning" — were all off. The decisive test isolates
+the real variable: the **client**, not the domain and not the cipher.
 
-- `discoveryservice.windowsphone.com` → **completes** (ClientKeyExchange + GCM
-  Finished).
-- `iecvlist.microsoft.com` → **RST before ClientKeyExchange**, no TLS alert.
+Point IE's compat-list URL (`HKLM\...\Internet Explorer\BrowserEmulation\
+CVListDownloadUrl`) at a **single, non-pinned** host,
+`discoveryservice.windowsphone.com`, served locally over 0xC030 with a trusted
+test-CA cert through the `connect_hook` shim, and serve it from a **concurrent**
+TLS server (so no idle connection can block another). In one boot, same cert,
+same ROOT-store trust, same revocation, same host:
 
-The only variable is the domain. Windows ships pin rules for its own
-`microsoft.com` properties; a certificate that does not chain to the pinned CA is
-rejected before key exchange **regardless of what is in the ROOT store** — which
-is exactly what pinning is designed to do, so adding a root cannot defeat it.
-`windowsphone.com` carries no such pin, so the same test CA validates and the
-handshake completes. The other suspects were eliminated directly: revocation was
-cleared in HKLM, `.DEFAULT`, and the real per-user (DefApps) `NTUSER.DAT` with no
-effect; a plain **CBC** suite (0xC014) fails on `microsoft.com` too, so it is not
-GCM-specific; and the earlier "IE-vs-OS" capture turned out to be two retries to
-the *same* `windowsphone.com` endpoint, not two different clients.
+- The **OS discovery client** (fires ~t=33s, before IE launch) → **completes**:
+  `HANDSHAKE OK, ECDHE-RSA-AES256-GCM-SHA384`, ClientKeyExchange present.
+- **IE's own fetches** (seven attempts, t=129–163s, after IE launch) to the
+  *same* host → all **abort mid-handshake**: the client sends EOF right after
+  receiving the server Certificate, **before ClientKeyExchange**, no alert.
 
-So the GCM **record layer is proven end to end** against any non-pinned endpoint
-(the proof above and its fresh reproductions use `discoveryservice.windowsphone.com`,
-reached through the `connect_hook` shim). The GCM patch is not implicated in any
-of the `microsoft.com` failures. (Separately, IE Mobile's UI self-closes a few
-seconds after launch under this QEMU build, and IE's own automatic fetches all
-target pinned `microsoft.com` hosts — so IE is not a usable vehicle for a visible
-in-browser capture here, but that is a pinning/UX limitation, not a TLS-stack
-one.)
+Only the client differs, so this is not pinning (both hit the same non-pinned
+host) and not the cipher (the OS client completes 0xC030 to that host
+repeatedly). IE aborts at the point where a client evaluates the server
+certificate, so IE applies **stricter certificate validation than the OS HTTP
+client** and rejects the test-CA cert that the OS client accepts.
+
+Two earlier mistakes produced the "pinning" misreading, both now disproven:
+(1) the test server was `openssl s_server -www`, **single-threaded** — the OS
+client's completed-but-idle connection (handshake done, no HTTP GET) blocked
+every later IE connection, so IE *looked* like it failed on contact; and (2) the
+OS client's completion to `discoveryservice.windowsphone.com` was attributed to
+"non-pinned domain" when it was simply the lenient OS client, while the
+`iecvlist.microsoft.com` failure in the same capture was IE. The concurrent
+server plus a single shared non-pinned host removes both confounds. The other
+suspects were still eliminated directly: revocation was cleared in HKLM,
+`.DEFAULT`, and the per-user (DefApps) `NTUSER.DAT` with no effect; a plain
+**CBC** suite (0xC014) behaves the same per client, so it is not GCM-specific.
+
+So the GCM **record layer is proven end to end** — the OS client completes
+0xC030 to a real, non-pinned endpoint (`discoveryservice.windowsphone.com`,
+reached through `connect_hook`), repeatedly and in fresh reproductions. The GCM
+patch is not implicated in any of the handshake failures.
+
+The remaining gap for a *visible in-browser* capture is **IE's trust path**, not
+the cipher: IE rejects the test CA even though it is injected into the HKLM ROOT
+store, so WP8.1's chain engine for IE appears to gate root trust elsewhere
+(CTL/`authroot`-managed) rather than honouring a hand-injected ROOT entry. The
+OS automatic root-update mechanism is present and enabled (a cached `AuthRoot`
+CTL with a set `LastSyncTime`, no `DisableRootAutoUpdate`), but it did not fire a
+fresh fetch to `ctldl.windowsupdate.com` in any captured boot — so it cannot be
+relied on to pull a modern/test root on demand. Until the test CA lands in the
+store IE actually consults, IE will keep aborting post-Certificate; this is a
+trust-provisioning limitation, not a TLS-stack one.
 
 ### The keeper overlay
 
