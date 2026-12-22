@@ -603,6 +603,44 @@ revocation policy not set by these registry values, or a stale 2014
 trust-provisioning limitation in IE, not a TLS-stack one — the GCM stack
 completes 0xC030 for any client that accepts the certificate.
 
+### IE binary RE: the abort is a client cert-chain rejection, gate not yet pinpointed
+
+A reverse-engineering pass on IE Mobile's TLS stack narrowed *where* the abort
+lives without yet finding the exact gate. The browser process is classic
+`IExplore.exe` (confirmed by `psscan` over a live RAM dump), so it uses the
+WININET stack (imagebase `0x63000000`), which drives schannel. The wire capture
+is unambiguous: on every real `iecvlist.microsoft.com` fetch IE receives the
+**complete** server flight — ServerHello, Certificate, ServerKeyExchange,
+ServerHelloDone — and then **RSTs before ClientKeyExchange with no TLS alert**.
+That "full flight, then silent teardown" is the signature of a client rejecting
+the server cert *after* it has the whole chain, i.e. chain-policy validation, not
+a cipher or protocol fault.
+
+Three candidate validation gates were located, patched (size-stable, PE checksum
+recomputed, deployed in-place over the keeper image), and **each ruled out by
+test** — IE's teardown is byte-for-byte unchanged with all three applied:
+
+- WININET's `WinVerifyTrust(HTTPSPROV_ACTION)` wrapper (`fcn.630520b7`, forced to
+  return success). The patched page was confirmed *loaded* in the live IExplore
+  image (dump scan), yet had no effect — so this manual check is not the gate;
+  schannel rejects earlier, during `InitializeSecurityContext`, before WININET's
+  manual verify runs.
+- `webio.dll`'s `CertVerifyCertificateChainPolicy` caller (`fcn.10032042`) — the
+  WinHTTP engine path, not the one `IExplore.exe` takes.
+- SCHANNEL's serverAuth-EKU server-cert validator (`fcn.5880eed0`, result forced
+  to success) — one of **seven** `CertVerifyCertificateChainPolicy` sites in
+  schannel; the EKU-based guess did not change IE's behaviour, so either it is
+  not IE's path or the gate is a different site.
+
+Notably, in the same real-network boot IE/the OS complete 0xC02C to
+`discoveryservice.windowsphone.com` while `iecvlist.microsoft.com` alone keeps
+aborting, which is consistent with (but does not prove) a host-specific
+pin/special-case for the compat-list endpoint. Pinpointing the live gate needs
+dynamic observation — base-pin with `MoveImages=0`, then a hardware breakpoint
+on schannel's chain-validation / the ISC return during IE's `iecvlist`
+handshake, to read the exact `SECURITY_STATUS` — rather than further static
+guessing. The GCM record layer and the OS client are unaffected by any of this.
+
 ### The keeper overlay
 
 The deliverable overlay carries the two patched DLLs, the SCHANNEL gate patches,
