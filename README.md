@@ -69,6 +69,7 @@ tools/
   sslp_table.py            dump NCRYPTSSLP.DLL's cipher-suite table
   patch_ncryptsslp.py      add 0xC02F/0xC030 to NCRYPTSSLP.DLL (repurpose CBC records)
   patch_schannel.py        teach SCHANNEL.DLL to accept/drive 0xC02F/0xC030 (code cave)
+  patch_sysreg.py          register 0xC02F/0xC030 in the SYSTEM hive so schannel offers them
   vmctl.py                 QMP control: screendump, input events, for headless UI tests
   vmtype.py                QMP: send keystrokes to the guest (qcode keys)
   connect_hook.c           LD_PRELOAD shim: redirect guest :443 to a local test server
@@ -191,8 +192,9 @@ The fix has three parts: repurpose the unused ECDHE-RSA-CBC records in
 `NCRYPTSSLP.DLL` (`tools/patch_ncryptsslp.py`); retarget two suite-ID gates in
 `SCHANNEL.DLL` into a code cave (`tools/patch_schannel.py`); and — the part that
 actually makes the phone *offer* the suites — add each suite name to **four**
-registry locations, including a per-suite provider subkey that the offer builder
-resolves via `BCryptQueryProviderRegistration`. Proven against a local GCM-only
+registry locations (`tools/patch_sysreg.py`), including a per-suite provider
+subkey that the offer builder resolves via `BCryptQueryProviderRegistration`.
+Proven against a local GCM-only
 server (host pcap: ClientHello offers c030/c02f → server selects **0xC030** →
 full ClientKeyExchange / ChangeCipherSpec / Finished exchange). Details and the
 reverse-engineering path are in `docs/ENGINEERING-LOG.md` §7.
@@ -213,6 +215,7 @@ reverse-engineering path are in `docs/ENGINEERING-LOG.md` §7.
 | `sslp_table.py` | Dump NCRYPTSSLP.DLL's 0x58-byte cipher-suite records. |
 | `patch_ncryptsslp.py` | Add 0xC02F/0xC030 by repurposing the unused ECDHE-RSA-CBC records in `NCRYPTSSLP.DLL` (in place; fixes the PE checksum). |
 | `patch_schannel.py` | Retarget the two hardcoded suite-ID gates in `SCHANNEL.DLL` into a `.text` code cave so 0xC02F/0xC030 are accepted and correctly driven. |
+| `patch_sysreg.py` | Register the GCM suites in an offline `SYSTEM` hive so schannel *offers* them: size-stable rename of the six unused ECDHE-RSA-CBC-SHA2 names to their GCM equivalents across the `Functions` lists and per-suite subkeys, with `lh` hash/sort and base-block checksum repair. |
 | `vmctl.py` | QMP helper: `shot FILE.ppm`, tap/click events, for headless UI tests. |
 | `vmtype.py` | QMP helper: type text into the guest (`input-send-event` qcode keys). |
 | `connect_hook.c` | `LD_PRELOAD` shim that reroutes the guest's outbound `:443` to a local `openssl s_server`, for exercising the TLS stack end to end without a public peer. |

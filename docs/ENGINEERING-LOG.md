@@ -433,6 +433,16 @@ patch the `nk` name, recompute the `lh` subkey-list hash
 base-block checksum — keeping `data_end` at the initialized size so
 `ntfs_inplace.py` can deploy it with no NTFS size change.
 
+This whole registry step is scripted as `tools/patch_sysreg.py`
+(`patch_sysreg.py IN_SYSTEM OUT_SYSTEM`): it renames the six CBC-SHA2 names to
+their GCM equivalents everywhere they occur — the per-suite subkeys plus the
+`Functions` lists in `Local\Default`, `Local\SSL`, and the provider KM/UM
+registrations — then repairs the one affected `lh` list and the base-block
+checksum, all size-stable. It was validated by applying it to a stock `SYSTEM`
+hive and confirming the result is byte-for-byte equivalent (in this subtree) to
+the hand-built working hive, including that each renamed subkey is reachable by
+name through the kernel's binary search.
+
 ### End-to-end proof
 
 Verified against a local GCM-only server
