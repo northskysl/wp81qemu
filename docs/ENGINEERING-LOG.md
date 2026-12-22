@@ -583,11 +583,25 @@ the cipher: IE rejects the test CA even though it is injected into the HKLM ROOT
 store, so WP8.1's chain engine for IE appears to gate root trust elsewhere
 (CTL/`authroot`-managed) rather than honouring a hand-injected ROOT entry. The
 OS automatic root-update mechanism is present and enabled (a cached `AuthRoot`
-CTL with a set `LastSyncTime`, no `DisableRootAutoUpdate`), but it did not fire a
-fresh fetch to `ctldl.windowsupdate.com` in any captured boot — so it cannot be
-relied on to pull a modern/test root on demand. Until the test CA lands in the
-store IE actually consults, IE will keep aborting post-Certificate; this is a
-trust-provisioning limitation, not a TLS-stack one.
+CTL — Microsoft-signed, `ThisUpdate` 2026-11, hundreds of roots — with a set
+`LastSyncTime`, no `DisableRootAutoUpdate`), but it never fired a fresh fetch to
+`ctldl.windowsupdate.com` in any captured boot (not at boot, not on-demand while
+IE validated a real chain), and forcing it by zeroing `LastSyncTime` only
+crash-loops MainOS before the logo — so it cannot be relied on to pull a root on
+demand.
+
+Crucially, the problem is not merely *which* root: injecting the **genuine**
+`DigiCert Global Root G2` (the real `iecvlist.microsoft.com` chains to it, and it
+is already in the cached CTL) into the ROOT store, with the server-sent
+intermediate added and revocation disabled, still has IE abort every real
+`iecvlist` connection post-Certificate, pre-ClientKeyExchange, no alert — the
+same teardown as with the test CA, on a keeper overlay where IE is stable. So a
+root-store entry (test *or* genuine) is not what IE consults; the residual check
+lives in IE Mobile's own binaries (CTL-path trust linkage, a process-level
+revocation policy not set by these registry values, or a stale 2014
+`microsoft.com` expectation that the current chain no longer matches). This is a
+trust-provisioning limitation in IE, not a TLS-stack one — the GCM stack
+completes 0xC030 for any client that accepts the certificate.
 
 ### The keeper overlay
 
