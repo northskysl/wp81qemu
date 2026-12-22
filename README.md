@@ -40,6 +40,11 @@ never written to. No Hyper-V, no nested virtualization, no Windows host.
   binary patching): smuggle `TESTSIGNING` past winload's option scrubber using
   the CVE-2015-2552 UTF-16→ANSI low-byte truncation flaw. Verified: a modified
   (effectively unsigned) system DLL loads and the system stays stable.
+- **Modern TLS added to the phone's own stack: ECDHE-RSA-AES-GCM.** Stock WP 8.1
+  has no `TLS_ECDHE_RSA_WITH_AES_128/256_GCM` (0xC02F/0xC030) — the suite most
+  RSA-certificate sites prefer. Patched `NCRYPTSSLP.DLL` + `SCHANNEL.DLL` +
+  registry now **offer, negotiate, and complete** both suites, proven end to end
+  in a host pcap. See §7.
 - **Deep reverse-engineering notes** of the WP 8.1 boot chain, winload's
   option scrubber, ntoskrnl's CI-flag parser, and ci.dll's `CiInitialize`
   (see `docs/`).
@@ -62,7 +67,11 @@ tools/
   peimports.py             PE import table → IAT addresses
   regread.py               read values from offline Windows registry hives
   sslp_table.py            dump NCRYPTSSLP.DLL's cipher-suite table
+  patch_ncryptsslp.py      add 0xC02F/0xC030 to NCRYPTSSLP.DLL (repurpose CBC records)
+  patch_schannel.py        teach SCHANNEL.DLL to accept/drive 0xC02F/0xC030 (code cave)
   vmctl.py                 QMP control: screendump, input events, for headless UI tests
+  vmtype.py                QMP: send keystrokes to the guest (qcode keys)
+  connect_hook.c           LD_PRELOAD shim: redirect guest :443 to a local test server
 qemu/
   wp81-emulator.patch      QEMU changes: hv-input device + tulip-21140 NIC
   README.md                how to build
@@ -167,20 +176,26 @@ irrelevant for this route.
 ## Status of the TLS modernization (secondary goal)
 
 The emulator is a test bed for getting WP 8.1 (and real Lumias) onto today's
-HTTPS internet. Verified working already:
+HTTPS internet. Verified working:
 
 - TLS 1.2 with ECDSA certs chains to built-in or auto-updated roots
   (letsencrypt.org, api.live.net / DigiCert G2 — the phone fetches missing
   roots from Microsoft's live root program).
 - Automatic root update via `ctldl.windowsupdate.com` works.
+- **`TLS_ECDHE_RSA_WITH_AES_128/256_GCM` (0xC02F/0xC030) — added and proven end
+  to end.** Stock WP 8.1 has AES-GCM only for ECDHE-ECDSA / DHE-RSA / RSA, never
+  for ECDHE-RSA, so RSA-certificate sites that only offer ECDHE-RSA-GCM failed.
+  The patched stack now **offers, negotiates, and completes** both suites.
 
-Remaining gap (the reason for the DLL patching): **no
-`TLS_ECDHE_RSA_WITH_AES_128/256_GCM` (0xC02F/0xC030)** in the phone's TLS
-stack, so RSA-certificate sites that only offer ECDHE-RSA-GCM fail. The plan
-(repurpose the rarely-used ECDHE-RSA-CBC table records in NCRYPTSSLP.DLL,
-patch two hardcoded suite checks in SCHANNEL.DLL, update the registry
-`Functions` lists) is documented in `docs/ENGINEERING-LOG.md` §7 ("The plan").
-With CI now defeated, this is unblocked.
+The fix has three parts: repurpose the unused ECDHE-RSA-CBC records in
+`NCRYPTSSLP.DLL` (`tools/patch_ncryptsslp.py`); retarget two suite-ID gates in
+`SCHANNEL.DLL` into a code cave (`tools/patch_schannel.py`); and — the part that
+actually makes the phone *offer* the suites — add each suite name to **four**
+registry locations, including a per-suite provider subkey that the offer builder
+resolves via `BCryptQueryProviderRegistration`. Proven against a local GCM-only
+server (host pcap: ClientHello offers c030/c02f → server selects **0xC030** →
+full ClientKeyExchange / ChangeCipherSpec / Finished exchange). Details and the
+reverse-engineering path are in `docs/ENGINEERING-LOG.md` §7.
 
 ## Tools reference
 
@@ -196,7 +211,11 @@ With CI now defeated, this is unblocked.
 | `peimports.py` | Map a PE's import table to IAT addresses. |
 | `regread.py` | Read values from offline registry hives. |
 | `sslp_table.py` | Dump NCRYPTSSLP.DLL's 0x58-byte cipher-suite records. |
+| `patch_ncryptsslp.py` | Add 0xC02F/0xC030 by repurposing the unused ECDHE-RSA-CBC records in `NCRYPTSSLP.DLL` (in place; fixes the PE checksum). |
+| `patch_schannel.py` | Retarget the two hardcoded suite-ID gates in `SCHANNEL.DLL` into a `.text` code cave so 0xC02F/0xC030 are accepted and correctly driven. |
 | `vmctl.py` | QMP helper: `shot FILE.ppm`, tap/click events, for headless UI tests. |
+| `vmtype.py` | QMP helper: type text into the guest (`input-send-event` qcode keys). |
+| `connect_hook.c` | `LD_PRELOAD` shim that reroutes the guest's outbound `:443` to a local `openssl s_server`, for exercising the TLS stack end to end without a public peer. |
 
 ## Acknowledgements
 

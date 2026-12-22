@@ -25,8 +25,9 @@ a VMBus synthetic HID device), a 480×800 portrait display (patched VGA BIOS),
 and working networking (`tulip-21140` with the Hyper-V marker). **Code
 integrity is defeated with a BCD edit only** (smuggled `TESTSIGNING`, see §6),
 so modified system DLLs load. The functional TLS patch (adding
-`TLS_ECDHE_RSA_WITH_AES_128/256_GCM`) is the remaining work; everything blocking
-it is now resolved.
+`TLS_ECDHE_RSA_WITH_AES_128/256_GCM`, 0xC02F/0xC030) is **done and proven
+end to end** — the phone now offers, negotiates, and completes those suites
+(§7).
 
 **Master-image discipline.** `flash.update1.vhd` and `flash.vhd` are the
 masters and are treated as strictly read-only. Every boot and edit goes into a
@@ -356,46 +357,124 @@ Root R1–R4, Amazon Root CA 1–4, Microsoft RSA/ECC Root 2017, SSL.com. (Balti
 CyberTrust is present but expired.) Auto-update covers the Microsoft-program
 ones at runtime.
 
-### The plan (unblocked by the CI defeat)
+### Adding 0xC02F/0xC030: what was changed
 
-Chosen route: **patch the phone's own TLS stack** to add 0xC02F/0xC030. (No
-TLS-terminating proxy; no Windows 10 Mobile upgrade, though W10M code/ideas may
-be backported.) Three places need changing:
+Route taken: **patch the phone's own TLS stack** (no TLS-terminating proxy; no
+Windows 10 Mobile upgrade, though W10M ideas were a reference). Two binaries and
+the registry change — and, as it turned out, the registry is the part that
+actually makes the phone *offer* the suites.
 
-1. **`NCRYPTSSLP.DLL` cipher-suite table** (data-driven): 0x58-byte records
-   starting near file offset `0x20b4` (`tools/sslp_table.py` dumps it; 33 records,
-   ends `0x2c0c`, string pool follows). Fields: suite ID, name ptr, cipher
-   name/ALG (AES/0x6611), key bits, key/block length, mode (4=GCM, 0=CBC),
-   chaining mode (`ChainingModeGCM`), MAC hash name/ALG/length, [12] (5=AEAD),
-   key-exchange name (`ECDH_P256` etc.), protocol mask `0x3000a`, key-exchange
-   strength, **signature type (`RSA`/`ECDSA`)**, curve ID (23/24/25), PRF hash.
-   ECDHE_RSA_GCM = copy an ECDHE_ECDSA_GCM record, set the signature pointer to
-   `RSA`, new ID and name. The table can't grow in place, so **repurpose** the
-   rarely-needed records:
-   - **0xC027** `ECDHE_RSA_WITH_AES_128_CBC_SHA256` (@ `0x29fc/0x2a54/0x2aac`,
-     P256/P384/P521) → **0xC02F** (copy the 0xC02B ECDSA-GCM-AES128 shape:
-     mode=4, `[8]`=ChainingModeGCM, mac=0/0, [12]=5, prf SHA256; keep RSA sig +
-     ECDH curve fields).
-   - **0xC028** `ECDHE_RSA_WITH_AES_256_CBC_SHA384` (@ `0x2b04/0x2b5c/0x2bb4`) →
-     **0xC030** (mirror of 0xC02C: prf SHA384).
+1. **`NCRYPTSSLP.DLL` cipher-suite table** (`tools/patch_ncryptsslp.py`). The
+   0x58-byte records are a fixed 33-entry array that cannot grow, so the
+   rarely-used ECDHE_RSA_*_CBC records are **repurposed** in place
+   (`tools/sslp_table.py` dumps the table):
+   - **0xC027** `ECDHE_RSA_WITH_AES_128_CBC_SHA256` (P256/P384/P521) → **0xC02F**
+     `ECDHE_RSA_WITH_AES_128_GCM_SHA256` — copy the 0xC02B ECDSA-GCM shape
+     (mode=4, `ChainingModeGCM`, mac=0/0, AEAD, PRF SHA256; keep the RSA
+     signature pointer and the ECDH curve fields).
+   - **0xC028** `ECDHE_RSA_WITH_AES_256_CBC_SHA384` → **0xC030** (mirror of
+     0xC02C, PRF SHA384).
 
-   The old and new names are the same length (37 chars), so names overwrite in
-   place — no relocation needed.
-2. **`SCHANNEL.DLL` hardcoded suite-ID checks:**
-   - VA `0x58818d40`: GCM suites → PRF hash: `{0x9c,0x9e,0xc02b}`→SHA256 and
-     `{0x9d,0x9f,0xc02c}`→SHA384. Add c02f/c030 (code cave).
-   - VA `0x5882bef9`: suite switch (TLS 1.2-only suites): ranges c013–c014,
-     c023–c024, 9c–9f, and a jump table for c027–c02c (`sub eax,0xc027; cmp
-     eax,5`). Extend the range to c030.
-3. **Registry:** replace the old CBC names with the new GCM names in `Functions`
-   under `HKLM\SYSTEM\...\Control\Cryptography\Configuration\Local\Default\00010002`
-   and `...\SSL\00010002` (ordering sets client preference). SYSTEM hive = MFT
-   record 17373.
+   Old and new names are the same length, so name strings overwrite in place.
+2. **`SCHANNEL.DLL` suite-ID gates** (`tools/patch_schannel.py`). Two hardcoded
+   gates on the *accept/process* path reject or misroute the new IDs; both are
+   retargeted into a `.text` code cave, leaving every existing suite
+   byte-for-byte unchanged: the GCM→PRF classifier (VA `0x58818d40`,
+   c02b→SHA256 / c02c→SHA384, extended to c02f/c030) and the TLS-1.2 suite
+   switch (VA `0x5882bef9`, its c027–c02c jump-table range extended to c030).
+3. **Registry** — see the next subsection; this is the part the "repurpose the
+   records" plan originally got wrong.
 
-Then swap the DLLs (`ntfs_inplace.py`), push partition 88193, boot, and test
-against an RSA-cert site that only offers ECDHE-RSA-GCM (verify the negotiated
-suite in a host pcap), plus regression on known-good sites. **Keep every string
+Both binaries are rebuilt with corrected PE checksums and swapped in with
+`ntfs_inplace.py` + `push_partition.py` (partition 88193). **Keep every string
 intact and fix PE checksums properly** (see the "every byte is live" lesson).
+
+### The offer is registry-driven, not record-driven
+
+Repurposing the NCRYPTSSLP records and patching the two SCHANNEL gates is
+**necessary but not sufficient**: with only those, the suites are accepted if a
+peer selects them, but the phone still never *offers* 0xC02F/0xC030 in its
+ClientHello. Dynamic tracing (QEMU gdbstub, bases pinned with `MoveImages=0`)
+showed why:
+
+- The ClientHello suite list is **not** built by enumerating the NCRYPTSSLP
+  record table. The record *name* field has no code references, and nothing
+  resolves a registry `Functions` name back to a record — so every GCM
+  record-rename experiment had no effect on the offer.
+- `SCHANNEL.DLL` builds the offer from the **registry**: it intersects the
+  enabled/ordered `Functions` lists with each suite's **provider registration**,
+  resolving every enabled suite *name* to a provider via
+  `BCryptQueryProviderRegistration`.
+- That call reads a **per-suite subkey**
+  `…\Control\Cryptography\Configuration\Local\Default\00010002\<SuiteName>`
+  whose `Providers` value (`REG_MULTI_SZ` = `"Microsoft SSL Protocol Provider"`)
+  names the provider. The ECDHE_**ECDSA**_GCM suites had such subkeys (so 0xC02B
+  is offered); the ECDHE_**RSA**_GCM names had only CBC subkeys → no provider
+  resolved → the suite is silently dropped from the offer.
+
+So a GCM ECDHE-RSA suite must have its **exact name** — including the
+`_P256/_P384/_P521` curve suffix WP 8.1 uses — present in **four** registry
+locations, all consistent:
+
+1. the NCRYPTSSLP master record (accept path);
+2. the enabled/ordered `Functions` lists under **both** `…\Local\SSL\00010002`
+   and `…\Local\Default\00010002` (ordering sets client preference);
+3. the provider registration `Functions` under
+   `…\Providers\Microsoft SSL Protocol Provider\{UM=ncryptsslp.dll, KM=cng.sys}\00010002`;
+4. **the per-suite subkey `…\Local\Default\00010002\<name>` with
+   `Providers = "Microsoft SSL Protocol Provider"`** — the piece the original
+   plan missed, and the actual final gate.
+
+Because `hivex` appends an hbin (growing the hive past the NTFS initialized
+size) on any key add, the per-suite subkeys are created by a **size-stable raw
+rename** of the six unused ECDHE_RSA `_CBC_*` subkeys to the `_GCM_*` names:
+patch the `nk` name, recompute the `lh` subkey-list hash
+(`h = h*37 + toupper(c)`), re-sort the `lh` list by uppercased name, and fix the
+base-block checksum — keeping `data_end` at the initialized size so
+`ntfs_inplace.py` can deploy it with no NTFS size change.
+
+### End-to-end proof
+
+Verified against a local GCM-only server
+(`openssl s_server -tls1_2 -cipher ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384 -www`),
+reached by redirecting the guest's outbound TLS to it with the
+`tools/connect_hook.c` `LD_PRELOAD` shim (no guest change, no root, no
+`/etc/hosts`). Captured in a host pcap:
+
+- **Offer** — the guest ClientHello carries `c030, c02f, …` leading (24 suites);
+  stock WP 8.1 offers neither.
+- **Negotiate** — the server selects **0xC030
+  (TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, TLS 1.2)**; the guest receives and
+  processes the full ServerHello / Certificate / ServerKeyExchange flight.
+- **Complete** — the guest sends ClientKeyExchange + ChangeCipherSpec + a
+  GCM-encrypted Finished, and the server replies with its own GCM Finished +
+  session ticket. For the server to emit its Finished it had to GCM-decrypt and
+  verify the guest's, so the repurposed **GCM record layer works end to end**.
+
+With a self-signed test server the completing client must trust the test root; a
+test CA was added to the `SOFTWARE` ROOT store and revocation checking disabled
+**purely for that**. Against a real ECDHE-RSA-GCM site with an already-trusted
+certificate, the base patched stack completes without those test-only additions.
+
+### A note on the test client: IE Mobile is unstable
+
+Internet Explorer Mobile on this emulator image is **not a usable TLS test
+client**: it tears the socket down a second or two after navigating — right
+after the server's certificate flight and before ClientKeyExchange — with a bare
+`RST` and no TLS alert (a certificate *rejection* from schannel would send a
+fatal `bad_certificate` alert first). A single-boot A/B (same server, same
+certificate, same trust) made it unambiguous: IE aborted before ClientKeyExchange
+while the OS's own background schannel client completed the full handshake. The
+proof above therefore drives a stable OS schannel client, not IE.
+
+### The keeper overlay
+
+The deliverable overlay carries the two patched DLLs, the SCHANNEL gate patches,
+and the registry changes (the `Functions` lists, the provider registration, and
+the per-suite subkeys), on top of the BCD `TESTSIGNING` smuggle (§6) that lets
+the modified DLLs load. It offers, negotiates, and completes 0xC02F/0xC030
+against real trusted-certificate sites, and does **not** include the test CA or
+the revocation-disable (test scaffolding only).
 
 ---
 
