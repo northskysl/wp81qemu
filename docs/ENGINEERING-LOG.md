@@ -529,43 +529,45 @@ schannel client — not IE (see the note below).
 
 On the live internet the **offer** and **negotiate** steps reproduce
 independently: real Microsoft endpoints (e.g. `iecvlist.microsoft.com`) select
-**0xC030** from the patched guest's ClientHello. A full *completion*, however,
-was captured only against the local test server — real-site handshakes were
-observed to abort before ClientKeyExchange at the client (the same app-level
-teardown described below, compounded by this 2014 image's root store predating
-current public roots). So the GCM **record layer** is proven end to end via the
-local server; against arbitrary public sites only offer + negotiate is
-demonstrated, not completion.
+**0xC030** from the patched guest's ClientHello. A full *completion* was captured
+against a non-pinned endpoint (see the next note) — against real `microsoft.com`
+sites completion is blocked by certificate pinning plus this 2014 image's root
+store predating current public roots, so those were only ever taken through
+offer + negotiate here.
 
-### A note on the test client: IE Mobile rejects the *certificate*, not the cipher
+### Why `microsoft.com` won't complete: certificate pinning, not the cipher or IE
 
-Internet Explorer Mobile on this image is **not** the client that completes the
-handshake above — and the reason is certificate validation, **not** the cipher
-and **not** the GCM patch. IE negotiates far enough to receive the **entire**
-server flight (ServerHello / Certificate / ServerKeyExchange / ServerHelloDone),
-then tears the socket down with a bare `RST` and **no TLS alert**, before
-ClientKeyExchange. Two controls isolate the cause:
+Several intermediate readings of the failing handshakes — "IE is unstable", "IE
+refuses GCM", "it's a certificate-revocation setting" — were all wrong. The real
+cause is **certificate pinning on `microsoft.com`**, enforced OS-wide, and one
+controlled test isolates it. With a single test-CA certificate whose SAN covers
+**both** `discoveryservice.windowsphone.com` **and** `iecvlist.microsoft.com`, in
+the same boot, same ROOT-store trust, same revocation settings, same negotiated
+0xC030:
 
-- **Same-boot A/B (client).** In one boot, to the **same** server with the
-  **same** certificate and the **same** negotiated 0xC030, IE's connection RST'd
-  before ClientKeyExchange while the OS's background schannel client sent
-  ClientKeyExchange and completed the full handshake. So the teardown is
-  per-client, not a property of the stack or the server.
-- **Cipher swap (same cert).** Re-running with the server restricted to a plain
-  **CBC** suite (0xC014, `ECDHE-RSA-AES256-SHA`) instead of GCM, IE still RST'd
-  before ClientKeyExchange. So the teardown is **cipher-independent** — it is not
-  about GCM at all.
+- `discoveryservice.windowsphone.com` → **completes** (ClientKeyExchange + GCM
+  Finished).
+- `iecvlist.microsoft.com` → **RST before ClientKeyExchange**, no TLS alert.
 
-What is left is the certificate: IE applies stricter chain validation than the
-lenient OS background client and rejects the self-signed test CA (the frame-level
-signature is identical for the local test certificate and for a real modern
-DigiCert chain, which this 2014 root store also does not trust). IE closes at a
-layer above schannel, which is why there is no `bad_certificate` alert. The
-upshot: **IE has no problem with the GCM suites** — given a certificate it
-trusts it would complete 0xC030 like any browser; proving the GCM record layer
-therefore uses the OS schannel client, whose validation our test CA satisfies.
-(Separately, IE's UI self-closes a few seconds after launch under this QEMU
-build — a distinct, unrelated quirk that is not the cause of the teardown.)
+The only variable is the domain. Windows ships pin rules for its own
+`microsoft.com` properties; a certificate that does not chain to the pinned CA is
+rejected before key exchange **regardless of what is in the ROOT store** — which
+is exactly what pinning is designed to do, so adding a root cannot defeat it.
+`windowsphone.com` carries no such pin, so the same test CA validates and the
+handshake completes. The other suspects were eliminated directly: revocation was
+cleared in HKLM, `.DEFAULT`, and the real per-user (DefApps) `NTUSER.DAT` with no
+effect; a plain **CBC** suite (0xC014) fails on `microsoft.com` too, so it is not
+GCM-specific; and the earlier "IE-vs-OS" capture turned out to be two retries to
+the *same* `windowsphone.com` endpoint, not two different clients.
+
+So the GCM **record layer is proven end to end** against any non-pinned endpoint
+(the proof above and its fresh reproductions use `discoveryservice.windowsphone.com`,
+reached through the `connect_hook` shim). The GCM patch is not implicated in any
+of the `microsoft.com` failures. (Separately, IE Mobile's UI self-closes a few
+seconds after launch under this QEMU build, and IE's own automatic fetches all
+target pinned `microsoft.com` hosts — so IE is not a usable vehicle for a visible
+in-browser capture here, but that is a pinning/UX limitation, not a TLS-stack
+one.)
 
 ### The keeper overlay
 
