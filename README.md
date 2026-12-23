@@ -206,6 +206,14 @@ modified** for this route, so the compressed-bootmgr wall is irrelevant here.
 (That wall — defeating kernel-image validation by binary-patching the boot
 chain — was solved separately; see the engineering log, §3 "Breaking the wall".)
 
+This smuggle relaxes **user-mode** image validation, which is all the OS
+schannel client needs. A **packaged / app-container** process such as IE Mobile
+takes a different, kernel-side path to validate a patched image page (an
+on-demand prototype-PTE fault), so getting the GCM patch to work *in the
+browser* additionally needs a small `ntoskrnl.exe` CI fix
+(`tools/patch_kernel_ci.py`) — and that modified kernel loads only via the
+boot-chain binary unlock above. See §7 of the engineering log.
+
 ## Status of the TLS modernization (secondary goal)
 
 The emulator is a test bed for getting WP 8.1 (and real Lumias) onto today's
@@ -216,20 +224,40 @@ HTTPS internet. Verified working:
   roots from Microsoft's live root program).
 - Automatic root update via `ctldl.windowsupdate.com` works.
 - **`TLS_ECDHE_RSA_WITH_AES_128/256_GCM` (0xC02F/0xC030) — added and proven end
-  to end.** Stock WP 8.1 has AES-GCM only for ECDHE-ECDSA / DHE-RSA / RSA, never
-  for ECDHE-RSA, so RSA-certificate sites that only offer ECDHE-RSA-GCM failed.
-  The patched stack now **offers, negotiates, and completes** both suites.
+  to end, in the browser, against the live internet.** Stock WP 8.1 has AES-GCM
+  only for ECDHE-ECDSA / DHE-RSA / RSA, never for ECDHE-RSA, so RSA-certificate
+  sites that only offer ECDHE-RSA-GCM failed. The patched stack now **offers,
+  negotiates, and completes** both suites, and **IE Mobile fetches the real
+  `iecvlist.microsoft.com` compat list over 0xC030** with Microsoft's genuine
+  certificate.
 
-The fix has three parts: repurpose the unused ECDHE-RSA-CBC records in
-`NCRYPTSSLP.DLL` (`tools/patch_ncryptsslp.py`); retarget two suite-ID gates in
-`SCHANNEL.DLL` into a code cave (`tools/patch_schannel.py`); and — the part that
-actually makes the phone *offer* the suites — add each suite name to **four**
-registry locations (`tools/patch_sysreg.py`), including a per-suite provider
-subkey that the offer builder resolves via `BCryptQueryProviderRegistration`.
-Proven against a local GCM-only
-server (host pcap: ClientHello offers c030/c02f → server selects **0xC030** →
-full ClientKeyExchange / ChangeCipherSpec / Finished exchange). Details and the
-reverse-engineering path are in `docs/ENGINEERING-LOG.md` §7.
+The fix has four parts:
+
+1. Repurpose the unused ECDHE-RSA-CBC records in `NCRYPTSSLP.DLL`
+   (`tools/patch_ncryptsslp.py`).
+2. Retarget two suite-ID gates in `SCHANNEL.DLL` into a code cave
+   (`tools/patch_schannel.py`).
+3. The part that actually makes the phone *offer* the suites — add each suite
+   name to **four** registry locations (`tools/patch_sysreg.py`), including a
+   per-suite provider subkey that the offer builder resolves via
+   `BCryptQueryProviderRegistration`.
+
+Those three make the **OS schannel client** offer, negotiate, and complete
+0xC030 (host pcap: ClientHello offers c030/c02f → server selects **0xC030** →
+full ClientKeyExchange / ChangeCipherSpec / Finished). For the result **in the
+browser** two more pieces are needed, because IE is a packaged process with a
+stricter per-process code-integrity path:
+
+4. A kernel per-page CI fix so IExplore can map the patched GCM page
+   (`tools/patch_kernel_ci.py`; needs the §3 boot-chain unlock to load the
+   modified kernel), and — for the live internet — install the modern roots
+   (`tools/install_root.py`: DigiCert Global Root G2/G3), which the 2014 image's
+   compiled-in store lacks.
+
+The earlier belief that IE's failure was certificate validation was wrong: IE
+was fail-faulting on the patched page's CI hash before it ever evaluated the
+cert. Details and the reverse-engineering path are in `docs/ENGINEERING-LOG.md`
+§7.
 
 ## Tools reference
 
@@ -250,6 +278,8 @@ reverse-engineering path are in `docs/ENGINEERING-LOG.md` §7.
 | `patch_ncryptsslp.py` | Add 0xC02F/0xC030 by repurposing the unused ECDHE-RSA-CBC records in `NCRYPTSSLP.DLL` (in place; fixes the PE checksum). |
 | `patch_schannel.py` | Retarget the two hardcoded suite-ID gates in `SCHANNEL.DLL` into a `.text` code cave so 0xC02F/0xC030 are accepted and correctly driven. |
 | `patch_sysreg.py` | Register the GCM suites in an offline `SYSTEM` hive so schannel *offers* them: size-stable rename of the six unused ECDHE-RSA-CBC-SHA2 names to their GCM equivalents across the `Functions` lists and per-suite subkeys, with `lh` hash/sort and base-block checksum repair. |
+| `patch_kernel_ci.py` | Relax `ntoskrnl.exe`'s per-page CI so a packaged app (IE) can map a patched user-mode image page: branch-redirect both `STATUS_INVALID_IMAGE_HASH` gates (the load-time `MiValidateImagePages` and the on-demand prototype-PTE resolver) to their page-insert success block, then recompute the PE checksum. Needs the §3 boot-chain unlock to load. `--check` to preview. |
+| `install_root.py` | Add trusted root certificates (DER/PEM) to the ROOT store of an offline `SOFTWARE` hive so modern chains validate (e.g. DigiCert Global Root G2/G3); optionally clears revocation checking. May grow the hive → raise initialized size with `ntfs_set_initsize.py` first. |
 | `vmctl.py` | QMP helper: `shot FILE.ppm`, tap/click events, for headless UI tests. |
 | `vmtype.py` | QMP helper: type text into the guest (`input-send-event` qcode keys). |
 | `connect_hook.c` | `LD_PRELOAD` shim that reroutes the guest's outbound `:443` to a local `openssl s_server`, for exercising the TLS stack end to end without a public peer. |

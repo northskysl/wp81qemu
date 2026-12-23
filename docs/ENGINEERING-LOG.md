@@ -24,11 +24,17 @@ sites again.
 a VMBus synthetic HID device), a 480×800 portrait display (patched VGA BIOS),
 and working networking (`tulip-21140` with the Hyper-V marker). **Code
 integrity is defeated with a BCD edit only** (smuggled `TESTSIGNING`, see §3),
-so modified system DLLs load (a full boot-chain binary unlock for modified
-*kernel* images is also proven — §3 "Breaking the wall"). The functional TLS patch (adding
-`TLS_ECDHE_RSA_WITH_AES_128/256_GCM`, 0xC02F/0xC030) is **done and proven
-end to end** — the phone now offers, negotiates, and completes those suites
-(§7).
+so modified system DLLs load, and a full boot-chain binary unlock for modified
+*kernel* images is also proven (§3 "Breaking the wall") — the kernel route the
+in-browser result below depends on. The TLS patch (adding
+`TLS_ECDHE_RSA_WITH_AES_128/256_GCM`, 0xC02F/0xC030) is **done and proven end to
+end, in the browser, against the live internet**: with the GCM record/registry
+patch, a kernel per-page CI fix (so the packaged IE process can map the patched
+page), and the modern DigiCert roots installed, IE Mobile **fetches the real
+`iecvlist.microsoft.com` compat list over 0xC030** with Microsoft's genuine
+certificate (§7). The one remaining live endpoint,
+`discoveryservice.windowsphone.com`, is blocked only by its own
+expired-in-2024 certificate — a Microsoft-side expiry, not a gap in this stack.
 
 **Master-image discipline.** `flash.update1.vhd` and `flash.vhd` are the
 masters and are treated as strictly read-only. Every boot and edit goes into a
@@ -208,15 +214,19 @@ them, and recompute PE checksums properly in the real patch.**
 
 ### Breaking the wall: the full boot-chain binary unlock
 
-The BCD smuggle defeats **user-mode** CI only — which is all the TLS work needs,
-since `NCRYPTSSLP.DLL` / `SCHANNEL.DLL` are user-mode images loaded by lsass. For
-completeness the harder route was also solved: a **binary unlock of the whole
-boot chain**, so that a modified *kernel* image (`winload.exe`, `ntoskrnl.exe`,
-`ci.dll`) loads. This matters because **no BCD flag relaxes winload's load-time
-validation of the kernel** on this build — the only way to load a modified
-kernel/ci.dll is to patch the chain's own validation, stage by stage. This route
-is not used by the shipped keeper (the smuggle is cleaner), but it is proven and
-its tooling is included.
+The BCD smuggle defeats **user-mode** CI only. That is enough for the **OS
+schannel client**, since `NCRYPTSSLP.DLL` / `SCHANNEL.DLL` are user-mode images
+loaded by lsass. It is **not** enough for an **in-browser** result: IE is a
+packaged / app-container process whose private, relocated image pages are
+validated on demand-fault by a *kernel* path (the prototype-PTE fault resolver)
+that the user-mode smuggle does not touch, so IE fail-faults on the patched GCM
+page — see §7, "Why IE wouldn't complete". Relaxing that gate means patching
+**`ntoskrnl.exe`**, and **no BCD flag relaxes winload's load-time validation of
+the kernel** on this build — so loading a modified kernel requires a **binary
+unlock of the whole boot chain**, patching each stage's validation. That route,
+once solved only "for completeness", is therefore what the in-browser TLS result
+actually runs on; the shipped OS-client-only build still uses the cleaner
+smuggle alone.
 
 **The decompression wall, solved.** `\BOOTMGR` (FAT root of partition 1) is a
 16-bit stub + a resource-only PE + the real `bootmgr.exe` stored as an
@@ -248,8 +258,17 @@ file and fails to boot.
    fold, skipping the 4-byte CheckSum field, plus the file length). CheckSum is
    at PE-header + `0x58`.
 
-   For `ntoskrnl.exe` the kernel page-hash check is three sites
-   (`28 04 00 c0` → `00 00 00 00`) plus the same PE-checksum recompute.
+   For `ntoskrnl.exe` the kernel's own per-page CI check reaches
+   `STATUS_INVALID_IMAGE_HASH` (`0xC0000428`) at three sites — two inside
+   `MiValidateImagePages` (the load-time validator) and one inside the
+   on-demand prototype-PTE fault resolver. Zeroing the three `mov eax,0xC0000428`
+   returns (`28 04 00 c0` → `00 00 00 00`) makes a modified kernel *load*, but it
+   returns success **without inserting the faulted page**, so the demand-fault
+   path a packaged app (IE) takes re-faults forever. The robust fix is a
+   **branch redirect** at each gate to the function's own page-map / insertion
+   success block (`tools/patch_kernel_ci.py`); see §7, "Why IE wouldn't
+   complete", where the second gate is what let IE map the patched GCM page. The
+   same PE-checksum recompute applies either way.
 
 **Deploy.** For bootmgr: patch `0x19d5a`, recompute its CheckSum, recompress,
 write the new `BMXH` compressed length, splice the stub + payload back to the
@@ -527,128 +546,138 @@ a test CA was added to the `SOFTWARE` ROOT store and revocation checking disable
 **purely for that**. The client that completes here is the OS's own background
 schannel client — not IE (see the note below).
 
-On the live internet the **offer** and **negotiate** steps reproduce
-independently: real Microsoft endpoints (e.g. `iecvlist.microsoft.com`) select
-**0xC030** from the patched guest's ClientHello. A full *completion* was captured
-against a real endpoint reached through `connect_hook` (see the next note) —
-against real `microsoft.com` sites with their live certificates completion is
-blocked by this 2014 image's root store predating current public roots (the chain
-does not validate), so those were only ever taken through offer + negotiate here.
+This is the **OS schannel client**. For an **in-browser** completion (IE is a
+packaged process with a stricter per-process CI path) and for a completion
+against a **live** Microsoft endpoint with its real certificate, see the next
+two notes: the first needs the kernel CI fix, the second needs the modern roots
+installed. With both, the real `iecvlist.microsoft.com` compat list is fetched
+over 0xC030 in the browser.
 
-### Why IE won't complete: client-side certificate validation, not the cipher
+### Why IE wouldn't complete: per-process code integrity, not the certificate
 
-Several intermediate readings of the failing handshakes — "IE is unstable", "IE
-refuses GCM", "it's a certificate-revocation setting", and (wrongly) "it's
-`microsoft.com` certificate pinning" — were all off. The decisive test isolates
-the real variable: the **client**, not the domain and not the cipher.
+Several intermediate readings of the failing handshakes — "IE refuses GCM",
+"it's a revocation setting", "it's `microsoft.com` pinning", and finally "IE
+applies stricter certificate validation, and the gate lives in IE's own
+binaries" — were all wrong. The decisive isolation (same host, same cert, same
+ROOT-store trust, same revocation, one *concurrent* server so no idle connection
+blocks another) did correctly show the variable is the **client**: the OS
+discovery client completes 0xC030 to a host where IE aborts. But the reason is
+not certificates. It is **code integrity, enforced per process.**
 
-Point IE's compat-list URL (`HKLM\...\Internet Explorer\BrowserEmulation\
-CVListDownloadUrl`) at a **single, non-pinned** host,
-`discoveryservice.windowsphone.com`, served locally over 0xC030 with a trusted
-test-CA cert through the `connect_hook` shim, and serve it from a **concurrent**
-TLS server (so no idle connection can block another). In one boot, same cert,
-same ROOT-store trust, same revocation, same host:
+IE is a packaged / app-container process. It maps NCRYPTSSLP.DLL's patched GCM
+page through the kernel's **on-demand prototype-PTE fault resolver** — a
+different path than the load-time `MiValidateImagePages` that lsass and the OS
+services use. ntoskrnl has **three** `STATUS_INVALID_IMAGE_HASH` (0xC0000428)
+return sites: two inside `MiValidateImagePages` and a third inside the
+proto-PTE resolver (which calls `MiValidateImagePages` as a subroutine). The
+kernel-CI relaxation that lets lsass load the patched DLL only covers the first
+function; the third gate is stock. So when IE demand-faults the tampered page
+the resolver returns 0xC0000428, the page is left not-present, and the fault
+surfaces as `STATUS_IN_PAGE_ERROR` → `RaiseFailFastException` → **the IE process
+dies mid-handshake.** On the wire that is exactly the observed signature: the
+full server flight received, then RST before ClientKeyExchange, no alert — the
+process dying, not a certificate being rejected. ("IE opens then closes within
+seconds" is the same event.)
 
-- The **OS discovery client** (fires ~t=33s, before IE launch) → **completes**:
-  `HANDSHAKE OK, ECDHE-RSA-AES256-GCM-SHA384`, ClientKeyExchange present.
-- **IE's own fetches** (seven attempts, t=129–163s, after IE launch) to the
-  *same* host → all **abort mid-handshake**: the client sends EOF right after
-  receiving the server Certificate, **before ClientKeyExchange**, no alert.
+Proof from a live RAM dump taken with IE frozen on the `iecvlist` handshake: in
+one dump, **lsass has the tampered NCRYPTSSLP page mapped and present** (CI
+relaxed at load), while **IExplore has the identical page as a not-present
+prototype PTE** it could never fault in; the dispatched exception record on IE's
+handshake thread is `0xC0000006` with param `0xC0000428` at that page. The
+certificate was a red herring: even the **genuine** `DigiCert Global Root G2`
+injected into the ROOT store did not help, because IE never reached certificate
+evaluation — it faulted on the page first. (That earlier "even the genuine root
+doesn't help, so the gate must be in IE's binaries" reading had the symptom
+right and the cause wrong.)
 
-Only the client differs, so this is not pinning (both hit the same non-pinned
-host) and not the cipher (the OS client completes 0xC030 to that host
-repeatedly). IE aborts at the point where a client evaluates the server
-certificate, so IE applies **stricter certificate validation than the OS HTTP
-client** and rejects the test-CA cert that the OS client accepts.
+**The fix (`tools/patch_kernel_ci.py`).** Cover the second gate too. Each gate
+is redirected — by a single relative branch — to the function's own page-map /
+insertion success block, *not* to a "return success" (returning success without
+inserting the page re-faults forever; that was the flaw in the earlier
+three-site `28 04 00 c0 → 00 00 00 00` approach). gate 1 forces
+`MiValidateImagePages`' hash-pass branch unconditional (`75 xx → eb xx`); gate 2
+retargets the proto-PTE resolver's one divert-to-fail-handler `jmp` to its
+map-success block. Six bytes plus a PE-checksum recompute. Loading this modified
+kernel requires the boot-chain binary unlock of §3 (no BCD flag relaxes
+winload's kernel check), so this is the **kernel** route, not the user-mode BCD
+smuggle.
 
-Two earlier mistakes produced the "pinning" misreading, both now disproven:
-(1) the test server was `openssl s_server -www`, **single-threaded** — the OS
-client's completed-but-idle connection (handshake done, no HTTP GET) blocked
-every later IE connection, so IE *looked* like it failed on contact; and (2) the
-OS client's completion to `discoveryservice.windowsphone.com` was attributed to
-"non-pinned domain" when it was simply the lenient OS client, while the
-`iecvlist.microsoft.com` failure in the same capture was IE. The concurrent
-server plus a single shared non-pinned host removes both confounds. The other
-suspects were still eliminated directly: revocation was cleared in HKLM,
-`.DEFAULT`, and the per-user (DefApps) `NTUSER.DAT` with no effect; a plain
-**CBC** suite (0xC014) behaves the same per client, so it is not GCM-specific.
+With the second gate covered, in a fresh boot IExplore **maps the tampered
+NCRYPTSSLP page and shares lsass's physical page**, no CI fault, and stays up.
+Against a trusted local server IE then completes **in-browser**, fetching the
+real `…/iecompatviewlist.xml` over GCM — captured both as cipher
+`ECDHE-RSA-AES256-GCM-SHA384` (0xC030) and `ECDHE-ECDSA-AES256-GCM-SHA384`
+(0xC02C): server log `HANDSHAKE OK` + the GET + response, guest pcap ServerHello
+→ ClientKeyExchange → Finished → application data, zero alerts, zero RSTs.
 
-So the GCM **record layer is proven end to end** — the OS client completes
-0xC030 to a real, non-pinned endpoint (`discoveryservice.windowsphone.com`,
-reached through `connect_hook`), repeatedly and in fresh reproductions. The GCM
-patch is not implicated in any of the handshake failures.
+A note on 0xC02C: it needed **no** NCRYPTSSLP edit. Stock WP 8.1 already ships
+complete ECDHE-ECDSA-GCM records (0xC02B/0xC02C) — only ECDHE-RSA-GCM was
+missing — so 0xC02C was never un-GCM; it only shared the same patched 4 KiB page
+that the second CI gate now makes loadable. The GCM record work (§"Adding
+0xC02F/0xC030") plus `patch_kernel_ci.py` therefore unblocks both the RSA-GCM
+and the ECDSA-GCM GCM paths in-browser.
 
-The remaining gap for a *visible in-browser* capture is **IE's trust path**, not
-the cipher: IE rejects the test CA even though it is injected into the HKLM ROOT
-store, so WP8.1's chain engine for IE appears to gate root trust elsewhere
-(CTL/`authroot`-managed) rather than honouring a hand-injected ROOT entry. The
-OS automatic root-update mechanism is present and enabled (a cached `AuthRoot`
-CTL — Microsoft-signed, `ThisUpdate` 2026-11, hundreds of roots — with a set
-`LastSyncTime`, no `DisableRootAutoUpdate`), but it never fired a fresh fetch to
-`ctldl.windowsupdate.com` in any captured boot (not at boot, not on-demand while
-IE validated a real chain), and forcing it by zeroing `LastSyncTime` only
-crash-loops MainOS before the logo — so it cannot be relied on to pull a root on
-demand.
+### The real internet: trust the modern roots (`tools/install_root.py`)
 
-Crucially, the problem is not merely *which* root: injecting the **genuine**
-`DigiCert Global Root G2` (the real `iecvlist.microsoft.com` chains to it, and it
-is already in the cached CTL) into the ROOT store, with the server-sent
-intermediate added and revocation disabled, still has IE abort every real
-`iecvlist` connection post-Certificate, pre-ClientKeyExchange, no alert — the
-same teardown as with the test CA, on a keeper overlay where IE is stable. So a
-root-store entry (test *or* genuine) is not what IE consults; the residual check
-lives in IE Mobile's own binaries (CTL-path trust linkage, a process-level
-revocation policy not set by these registry values, or a stale 2014
-`microsoft.com` expectation that the current chain no longer matches). This is a
-trust-provisioning limitation in IE, not a TLS-stack one — the GCM stack
-completes 0xC030 for any client that accepts the certificate.
+With the CI fix in place, the only thing between the patched phone and the live
+compat list is the 2014 root store. The live chains terminate in roots that
+postdate the image, and both are **re-confirmed by a host probe**:
 
-### IE binary RE: the abort is a client cert-chain rejection, gate not yet pinpointed
+- `iecvlist.microsoft.com` — RSA leaf (selects **0xC030**) → GeoTrust TLS RSA
+  CA G1 → **DigiCert Global Root G2**.
+- `discoveryservice.windowsphone.com` — ECDSA leaf (selects **0xC02C**) →
+  Microsoft Azure ECC TLS Issuing CA 05 → **DigiCert Global Root G3**.
 
-A reverse-engineering pass on IE Mobile's TLS stack narrowed *where* the abort
-lives without yet finding the exact gate. The browser process is classic
-`IExplore.exe` (confirmed by `psscan` over a live RAM dump), so it uses the
-WININET stack (imagebase `0x63000000`), which drives schannel. The wire capture
-is unambiguous: on every real `iecvlist.microsoft.com` fetch IE receives the
-**complete** server flight — ServerHello, Certificate, ServerKeyExchange,
-ServerHelloDone — and then **RSTs before ClientKeyExchange with no TLS alert**.
-That "full flight, then silent teardown" is the signature of a client rejecting
-the server cert *after* it has the whole chain, i.e. chain-policy validation, not
-a cipher or protocol fault.
+Servers send their intermediates in the handshake, so only the roots are added.
+`install_root.py` writes each root's DER into
+`HKLM\SOFTWARE\…\SystemCertificates\ROOT\Certificates\<thumb>\Blob` (and clears
+revocation for offline testing). The add can grow the hive past the NTFS
+initialized size; if so raise it with `ntfs_set_initsize.py` first (§8) — the
+SOFTWARE file is MFT record 17372.
 
-Three candidate validation gates were located, patched (size-stable, PE checksum
-recomputed, deployed in-place over the keeper image), and **each ruled out by
-test** — IE's teardown is byte-for-byte unchanged with all three applied:
+With G2/G3 installed and the guest clock current (QEMU uses host time; no `-rtc`
+override, and the ClientHello `gmt_unix_time` confirms "now"), a **real-network**
+boot — no `connect_hook`, real endpoints — completes end to end:
 
-- WININET's `WinVerifyTrust(HTTPSPROV_ACTION)` wrapper (`fcn.630520b7`, forced to
-  return success). The patched page was confirmed *loaded* in the live IExplore
-  image (dump scan), yet had no effect — so this manual check is not the gate;
-  schannel rejects earlier, during `InitializeSecurityContext`, before WININET's
-  manual verify runs.
-- `webio.dll`'s `CertVerifyCertificateChainPolicy` caller (`fcn.10032042`) — the
-  WinHTTP engine path, not the one `IExplore.exe` takes.
-- SCHANNEL's serverAuth-EKU server-cert validator (`fcn.5880eed0`, result forced
-  to success) — one of **seven** `CertVerifyCertificateChainPolicy` sites in
-  schannel; the EKU-based guess did not change IE's behaviour, so either it is
-  not IE's path or the gate is a different site.
+- `iecvlist.microsoft.com` (150.171.x) → **fetched over 0xC030 with Microsoft's
+  real certificate**: ClientHello → ServerHello (c030) → Certificate / SKE /
+  Done → ClientKeyExchange + ChangeCipherSpec + Finished → application-data
+  request and response → a resumed second connection. The genuine compat list
+  comes back over GCM.
+- `discoveryservice.windowsphone.com` (23.46.x) → still fails, blocked solely by
+  **its own expired certificate** (lapsed June 2024): it cannot validate at the
+  current clock, and rolling the clock back to 2023–24 would only make the
+  `iecvlist` cert "not yet valid" instead. That is a Microsoft-side expiry, not
+  a gap in this stack.
 
-Notably, in the same real-network boot IE/the OS complete 0xC02C to
-`discoveryservice.windowsphone.com` while `iecvlist.microsoft.com` alone keeps
-aborting, which is consistent with (but does not prove) a host-specific
-pin/special-case for the compat-list endpoint. Pinpointing the live gate needs
-dynamic observation — base-pin with `MoveImages=0`, then a hardware breakpoint
-on schannel's chain-validation / the ISC return during IE's `iecvlist`
-handshake, to read the exact `SECURITY_STATUS` — rather than further static
-guessing. The GCM record layer and the OS client are unaffected by any of this.
+So the end-to-end goal is met: the patched WP 8.1 x86 image offers, negotiates,
+and **completes GCM in the browser against a live Microsoft endpoint**. What
+remains out of reach is one server's lapsed certificate, nothing in the cipher,
+CI, or trust path on the phone.
+
+The earlier IE-binary RE pass (candidate `WinVerifyTrust` / schannel
+`CertVerifyCertificateChainPolicy` gates, each patched and found to have no
+effect) was chasing a certificate gate that does not exist: IE never reaches
+certificate evaluation on the patched build, so forcing any chain-policy site to
+succeed could not change the teardown. Those edits are superseded by the kernel
+CI fix and are not part of the build.
 
 ### The keeper overlay
 
 The deliverable overlay carries the two patched DLLs, the SCHANNEL gate patches,
 and the registry changes (the `Functions` lists, the provider registration, and
 the per-suite subkeys), on top of the BCD `TESTSIGNING` smuggle (§3) that lets
-the modified DLLs load. It offers, negotiates, and completes 0xC02F/0xC030
-against real trusted-certificate sites, and does **not** include the test CA or
-the revocation-disable (test scaffolding only).
+the modified DLLs load in lsass. That alone makes the **OS schannel client**
+offer, negotiate, and complete 0xC02F/0xC030.
+
+For an **in-browser** result it additionally carries the kernel CI branch-fixes
+(`patch_kernel_ci.py`) — which require the boot-chain binary unlock (§3) to load
+the modified kernel — so IExplore can map the patched GCM page; and for the
+**live internet** the DigiCert Global Root G2/G3 (`install_root.py`), so real
+Microsoft certificates validate. With all of these the real
+`iecvlist.microsoft.com` compat list is fetched over 0xC030 in the browser. The
+test CA and the revocation-disable are test scaffolding only and are **not**
+part of a trusted-root build.
 
 ---
 
