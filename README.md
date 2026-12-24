@@ -4,8 +4,11 @@
 
 Run the official **Windows Phone 8.1 Update 1** emulator image (from the WP 8.1
 SDK) directly under QEMU/KVM on Linux, with accurate touch, phone-resolution
-portrait display, working networking, and a **BCD-only defeat of code
-integrity** — then use it as a test bed for modernizing TLS and OS components on WP 8.1.
+portrait display, working networking, and **two proven defeats of code
+integrity** — a BCD-only smuggle that relaxes *user-mode* CI (enough for the OS
+TLS stack) and a full *boot-chain binary unlock* that loads a modified kernel
+(needed to complete modern TLS **in the browser**) — then use it as a test bed
+for modernizing TLS and OS components on WP 8.1.
 
 Everything here was done on a throwaway qcow2 overlay; the master VHDs are
 never written to. No Hyper-V, no nested virtualization, no Windows host.
@@ -17,9 +20,16 @@ never written to. No Hyper-V, no nested virtualization, no Windows host.
  └─────────────────────────────────────────────────────────────┘
     bootmgr: modifiable (not self-verified)     ← proven
     mobilestartup/winload: verified by bootmgr  ← proven (black screen / Auto Repair)
-    ci.dll: verifies every user-mode image      ← THE WALL
-    ...until:  BCD loadoptions " TESTSIGNING" (smuggled, CVE-2015-2552)
-               → ci!CiInitialize relaxes user-mode CI → modified DLLs load
+    ci.dll + ntoskrnl per-page CI               ← THE WALL
+
+    Two proven routes past it:
+      (A) BCD loadoptions " TESTSIGNING" (smuggled, CVE-2015-2552)
+          → ci!CiInitialize relaxes USER-MODE CI → modified DLLs load
+          → enough for the OS schannel TLS stack
+      (B) binary-unlock the boot chain (compressed bootmgr → winload) and
+          relax ntoskrnl's per-page CI → a modified KERNEL loads
+          → a packaged app (IE) can map a patched page
+          → modern TLS (GCM) completes in the browser
 ```
 
 ## Highlights
@@ -36,18 +46,24 @@ never written to. No Hyper-V, no nested virtualization, no Windows host.
   `tulip-21140` QEMU device does. Guest gets DHCP, DNS, and makes TLS 1.2
   connections; automatic root-certificate update (ctldl.windowsupdate.com)
   works, so Let's Encrypt / DigiCert G2 chains validate.
-- **Code integrity defeated with a BCD edit only** (no bootmgr/winload/ci.dll
-  binary patching): smuggle `TESTSIGNING` past winload's option scrubber using
-  the CVE-2015-2552 UTF-16→ANSI low-byte truncation flaw. Verified: a modified
-  (effectively unsigned) system DLL loads and the system stays stable. A full
-  boot-chain *binary* unlock (for modified kernel images) was also solved and
-  proven — decompressing/repatching the compressed bootmgr — but the shipped
-  image uses the simpler BCD route.
+- **Code integrity defeated two ways, both proven.**
+  - *User-mode CI, BCD edit only* (no bootmgr/winload/ci.dll binary patching):
+    smuggle `TESTSIGNING` past winload's option scrubber using the CVE-2015-2552
+    UTF-16→ANSI low-byte truncation flaw. A modified (effectively unsigned)
+    system DLL loads and the system stays stable — enough for the OS schannel
+    TLS stack.
+  - *Modified kernel images, full boot-chain binary unlock*: decompress and
+    repatch the compressed `bootmgr`, unlock `winload`, and relax `ntoskrnl`'s
+    per-page CI so a packaged app (IE Mobile) can map a patched page. This is the
+    route the **in-browser** GCM result runs on (§7); the OS-client-only build
+    needs only the BCD smuggle.
 - **Modern TLS added to the phone's own stack: ECDHE-RSA-AES-GCM.** Stock WP 8.1
   has no `TLS_ECDHE_RSA_WITH_AES_128/256_GCM` (0xC02F/0xC030) — the suite most
   RSA-certificate sites prefer. Patched `NCRYPTSSLP.DLL` + `SCHANNEL.DLL` +
-  registry now **offer, negotiate, and complete** both suites, proven end to end
-  in a host pcap. See §7.
+  registry now **offer, negotiate, and complete** both suites — proven end to
+  end, **in IE Mobile, against the live internet**: it fetches the real
+  `iecvlist.microsoft.com` compat list over 0xC030 with Microsoft's genuine
+  certificate (via the kernel-CI route and modern roots above). See §7.
 - **Deep reverse-engineering notes** of the WP 8.1 boot chain, winload's
   option scrubber, ntoskrnl's CI-flag parser, and ci.dll's `CiInitialize`
   (see `docs/`).
