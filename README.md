@@ -98,7 +98,6 @@ tools/
   vmctl.py                 QMP control: screendump, input events, for headless UI tests
   vmtype.py                QMP: send keystrokes to the guest (qcode keys)
   connect_hook.c           LD_PRELOAD shim: redirect guest :443 to a local test server
-  fetch_image.sh           fetch Microsoft's SDK ISO and extract flash.update1.vhd (Linux, no Windows)
 qemu/
   wp81-emulator.patch      QEMU changes: hv-input device + tulip-21140 NIC
   README.md                how to build
@@ -106,15 +105,16 @@ firmware/
   vgabios-480x800.bin      VGA BIOS with VBE modes rewritten to 480×800
 scripts/
   run-wp81.sh              launch script (overlay safety checks, touch, NIC, tracing)
+  fetch_image.sh           fetch Microsoft's SDK ISO and extract flash.update1.vhd (Linux, no Windows)
 ```
 
 **Not included:** the Microsoft emulator VHDs and any Microsoft binaries. You
 must supply your own copy of `flash.update1.vhd` from the *Windows Phone 8.1
 SDK* emulator images (`...\Microsoft SDKs\Windows Phone\v8.1\Emulation\Images\`).
-On Linux, `tools/fetch_image.sh` can download the SDK ISO from Microsoft's
+On Linux, `scripts/fetch_image.sh` can download the SDK ISO from Microsoft's
 official server and extract the VHD for you (it redistributes nothing; you must
-accept Microsoft's license — presented by the SDK installer, not shipped as a
-loose file in this ISO). The ISO is ~940 MiB (SHA-256
+accept Microsoft's license, which the SDK installer presents). The ISO is
+~940 MiB (SHA-256
 `ce5cba83133aa71c58353fd9e34ae143555adf78cb200f7ec77217a77b5d244d`, Microsoft's
 2025-02-13 release) and the extracted VHD is ~1.65 GiB. See [Legal](#legal).
 
@@ -131,9 +131,10 @@ loose file in this ISO). The ISO is ~940 MiB (SHA-256
 ## Quick start
 
 ```bash
-# 1. put flash.update1.vhd in the repo root (or edit scripts/run-wp81.sh)
-#    on Linux, to pull it straight from Microsoft's SDK ISO:
-#    ./tools/fetch_image.sh --accept-license
+# 1. get the emulator VHD. On Linux, pull it from Microsoft's SDK ISO
+#    (prompts to accept Microsoft's license, then downloads ~940 MiB):
+./scripts/fetch_image.sh
+#    — or place your own flash.update1.vhd in the repo root instead.
 
 # 2. build QEMU with the patch (see qemu/README.md), then:
 cd qemu && git apply ../wp81-emulator.patch
@@ -371,7 +372,6 @@ cert. Details and the reverse-engineering path are in `docs/ENGINEERING-LOG.md`
 | `vmctl.py` | QMP helper: `shot FILE.ppm`, tap/click events, for headless UI tests. |
 | `vmtype.py` | QMP helper: type text into the guest (`input-send-event` qcode keys). |
 | `connect_hook.c` | `LD_PRELOAD` shim that reroutes the guest's outbound `:443` to a local `openssl s_server`, for exercising the TLS stack end to end without a public peer. |
-| `fetch_image.sh` | Download the WP 8.1 SDK Update 1 ISO from Microsoft's official server and extract `flash.update1.vhd` from it (recursive 7z; finds the VHD by its `conectix` footer, not a hardcoded path). Linux-only, no Windows, no root. License-gated (the EULA is shown by the SDK installer; the script saves a loose license file next to the VHD only if the ISO carries one); redistributes nothing. `--iso` to use an ISO you already have. |
 
 ## Acknowledgements
 
@@ -389,7 +389,7 @@ cert. Details and the reverse-engineering path are in `docs/ENGINEERING-LOG.md`
 This repository contains **only original code, scripts, and documentation**.
 It contains **no Microsoft binaries and no emulator images**. The Windows
 Phone 8.1 SDK and its emulator images are Microsoft property; you must obtain
-them yourself and comply with Microsoft's license terms. `tools/fetch_image.sh`
+them yourself and comply with Microsoft's license terms. `scripts/fetch_image.sh`
 is a convenience that downloads the SDK ISO from Microsoft's own official server
 to *your* machine and extracts the VHD locally for your own interoperability /
 preservation use; it hosts, bundles, and redistributes nothing, and it requires
