@@ -4,3 +4,4 @@ work/
 *.qcow2
 *.vhd
 *.img
+*.iso
