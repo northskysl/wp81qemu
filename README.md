@@ -293,9 +293,13 @@ The emulator is a test bed for getting WP 8.1 (and real Lumias) onto today's
 HTTPS internet. Verified working:
 
 - TLS 1.2 with ECDSA certs chains to built-in or auto-updated roots
-  (letsencrypt.org, api.live.net / DigiCert G2 — the phone fetches missing
-  roots from Microsoft's live root program).
-- Automatic root update via `ctldl.windowsupdate.com` works.
+  (letsencrypt.org, api.live.net / DigiCert G2 — the phone's background
+  CryptoAPI client fetches missing roots from Microsoft's live root program).
+- Automatic root update via `ctldl.windowsupdate.com` works **for that
+  background client**. It did not carry the in-browser IE result: the live
+  `iecvlist` fetch validated against the compiled-in 2014 store, so the modern
+  roots were installed explicitly with `install_root.py` (below) rather than
+  left to auto-update. Treat the 2014 root store as the thing to fix for IE.
 - **`TLS_ECDHE_RSA_WITH_AES_128/256_GCM` (0xC02F/0xC030) — added and proven end
   to end, in the browser, against the live internet.** Stock WP 8.1 has AES-GCM
   only for ECDHE-ECDSA / DHE-RSA / RSA, never for ECDHE-RSA, so RSA-certificate

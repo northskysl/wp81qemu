@@ -431,9 +431,13 @@ Diagnosis used `-trace pci_cfg_write`, `-trace 'pci_update_mappings_*'`, and
   `x1.i.lencr.org`, CRLs checked) both loaded with a padlock, cipher
   `0xC02B` (ECDHE-ECDSA-AES128-GCM-SHA256).
 
-**Conclusion:** missing CA roots are *not* the blocker for roots in Microsoft's
-program, as long as the phone can reach `ctldl.windowsupdate.com` and the AIA
-URLs. The remaining limits are protocol-level.
+**Conclusion:** for the **background CryptoAPI / schannel client**, missing CA
+roots are *not* the blocker for roots in Microsoft's program, as long as the
+phone can reach `ctldl.windowsupdate.com` and the AIA URLs; the remaining limits
+there are protocol-level. This does **not** extend to IE's in-browser
+validation in the real-network run — see "trust the modern roots" below, where
+G2/G3 had to be installed explicitly; treat auto-update as a property of the
+background client, not a substitute for seeding IE's root store.
 
 ### The remaining gap
 
@@ -635,8 +639,12 @@ and the ECDSA-GCM GCM paths in-browser.
 ### The real internet: trust the modern roots (`tools/install_root.py`)
 
 With the CI fix in place, the only thing between the patched phone and the live
-compat list is the 2014 root store. The live chains terminate in roots that
-postdate the image, and both are **re-confirmed by a host probe**:
+compat list is the 2014 root store. (Auto-update, above, kept the *background*
+CryptoAPI client current, but it did not carry IE in this run — IE validated
+against the compiled-in 2014 store, which lacks these roots — so for the
+in-browser result the roots are seeded explicitly rather than left to
+auto-update.) The live chains terminate in roots that postdate the image, and
+both are **re-confirmed by a host probe**:
 
 - `iecvlist.microsoft.com` — RSA leaf (selects **0xC030**) → GeoTrust TLS RSA
   CA G1 → **DigiCert Global Root G2**.
