@@ -685,7 +685,7 @@ certificate evaluation on the patched build, so forcing any chain-policy site to
 succeed could not change the teardown. Those edits are superseded by the kernel
 CI fix and are not part of the build.
 
-### The keeper overlay
+### The deliverable overlay
 
 The deliverable overlay carries the two patched DLLs, the SCHANNEL gate patches,
 and the registry changes (the `Functions` lists, the provider registration, and
