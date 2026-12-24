@@ -115,8 +115,9 @@ See [Legal](#legal).
 ## Requirements
 
 - Linux x86_64 with KVM
-- QEMU ≥ 8.x **plus the patch in `qemu/`** (or a build from this project's
-  QEMU fork); `qemu-img`, `qemu-io`
+- An upstream QEMU tree **built with the patch in `qemu/`** (developed against
+  QEMU 10.0.16; the patch should apply to nearby versions — see
+  `qemu/README.md`); plus `qemu-img`, `qemu-io`
 - Python 3 with `python3-hivex` (Debian/Ubuntu: `python3-hivex libhivex0`)
 - The WP 8.1 Update 1 emulator image `flash.update1.vhd` (VHD format, ~1.65 GiB)
 - Optional: `ntfs-3g` tools (`ntfscat`, `ntfsls`) for inspecting the OS partition
