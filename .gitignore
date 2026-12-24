@@ -5,3 +5,4 @@ work/
 *.vhd
 *.img
 *.iso
+*.license.*

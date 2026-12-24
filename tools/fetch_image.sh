@@ -68,7 +68,10 @@ This downloads the Windows Phone 8.1 SDK Update 1 ISO from Microsoft's official
 server and extracts the emulator VHD from YOUR copy. The SDK and its images are
 Microsoft property, licensed under Microsoft's terms. This project ships no
 Microsoft binaries and redistributes nothing. Use only if you have the right to
-use the SDK, and comply with its license.
+use the SDK, and comply with its license. There is no stable public URL for the
+EULA; it is presented by the SDK installer. If the ISO happens to carry a loose
+license file, this script saves it next to the VHD as flash.update1.vhd.license.*
+(the WP 8.1 SDK does not, so expect "no license file found").
 ------------------------------------------------------------------------------
 EOF
 if [[ $ACCEPT -ne 1 ]]; then
@@ -141,6 +144,27 @@ find_vhd() {
     return 1
 }
 
+# Copy any license / EULA documents from the extracted tree next to the VHD,
+# deduped by content, so the user can read the exact terms they accepted.
+# The SDK ships its EULA inside the package rather than at a stable public URL,
+# so this surfaces whatever license text the ISO actually carries.
+surface_licenses() {
+    local outdir="$1" n=0 seen="" sum ext dst
+    while IFS= read -r -d '' lf; do
+        sum=$(sha256sum "$lf" | awk '{print $1}')
+        case " $seen " in *" $sum "*) continue ;; esac
+        seen="$seen $sum"
+        ext="${lf##*.}"
+        if [[ $n -eq 0 ]]; then dst="$outdir/$VHD_NAME.license.$ext"
+        else dst="$outdir/$VHD_NAME.license.$n.$ext"; fi
+        cp -f "$lf" "$dst" && { echo "  license: $dst" >&2; n=$((n+1)); }
+    done < <(find "$WORK" -type f \
+                 \( -iname 'license*' -o -iname '*eula*' -o -iname '*_license_*' \) \
+                 \( -iname '*.rtf' -o -iname '*.txt' -o -iname '*.htm' \
+                    -o -iname '*.html' -o -iname '*.md' \) -print0 2>/dev/null)
+    [[ $n -eq 0 ]] && echo "  (no license file found in the ISO; the SDK's EULA is also shown during install)" >&2
+}
+
 echo "extracting (this unpacks the ISO and any nested installers) ..." >&2
 L0="$WORK/l0"; mkdir -p "$L0"
 7z x -y -o"$L0" "$ISO" >/dev/null 2>&1 || die "could not open the ISO with 7z"
@@ -175,4 +199,6 @@ echo >&2
 echo "wrote $OUT" >&2
 echo "  size:   $(stat -c%s "$OUT") bytes" >&2
 echo "  sha256: $(sha256sum "$OUT" | awk '{print $1}')" >&2
+echo "loose license file from the ISO, if any (the EULA is normally shown by the installer):" >&2
+surface_licenses "$(dirname "$OUT")"
 echo "done. You can now run ./scripts/run-wp81.sh" >&2
