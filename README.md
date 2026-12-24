@@ -127,7 +127,7 @@ See [Legal](#legal).
 # 1. put flash.update1.vhd in the repo root (or edit scripts/run-wp81.sh)
 
 # 2. build QEMU with the patch (see qemu/README.md), then:
-cd qemu && git apply ../wp81-emulator.patch   # or use the prebuilt binary
+cd qemu && git apply ../wp81-emulator.patch
 # ... build as usual (x86_64-softmmu target is enough) ...
 
 # 3. create the overlay and boot (the script refuses to boot a master VHD)
