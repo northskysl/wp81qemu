@@ -106,7 +106,11 @@ Each link was probed with a harmless one-byte patch and observing boot:
 - **mobilestartup.exe** — modified → "Preparing Automatic Repair". Verified by
   bootmgr. Uncompressed x86 PE on the FAT partition.
 - **winload.exe** — modified → black hang (no boot). Verified by the launcher.
-  Uncompressed, on MainOS at `/Windows/system32/BOOT/winload.exe`.
+  Uncompressed, on MainOS directly in `/Windows/system32/winload.exe` (the
+  `system32/boot/` subdirectory is empty on this image; mobilestartup lives on
+  the FAT EFIESP partition). Unlike `ntoskrnl.exe`, plain `ntfscat` returns 0
+  bytes for it here, so reach it by the tools' flat MFT scan rather than through
+  ntfs-3g path lookup (see the Deploy note below).
 - **ci.dll** — validates every user-mode system image at load against the signed
   policy. One broken byte in a system DLL → image refused to map → dependent
   service dies → reboot + app-launch failure.
