@@ -234,9 +234,13 @@ smuggle alone.
 the compressed length (`0x68a4`) and decompressed length (`0x68a8`); the payload
 starts at `0x88b0`. `tools/xca_huff_decompress.py` unpacks it to a clean x86 PE;
 `tools/xca_huff_compress.py` repacks it. The compressor is deliberately
-**match-capable** so the result fits back inside the original compressed size —
-the boot stub's load buffer is fixed, and a literals-only stream inflates the
-file and fails to boot.
+**match-capable** so the result stays small enough for the boot stub's load
+buffer. That buffer is *not* limited to the original compressed size: the
+working patched `\BOOTMGR` is ~10 KiB larger than stock (373,482 vs 363,404
+compressed) and boots fine (verified to the Start screen). What the buffer will
+not take is a *literals-only* stream, which roughly doubles the payload and
+overflows it — hence the compressor must emit matches, not merely fit some exact
+size.
 
 **The two-part patch, applied at each stage.** Both parts are required:
 
@@ -270,18 +274,25 @@ file and fails to boot.
    complete", where the second gate is what let IE map the patched GCM page. The
    same PE-checksum recompute applies either way.
 
-**Deploy.** For bootmgr: patch `0x19d5a`, recompute its CheckSum, recompress,
-write the new `BMXH` compressed length, splice the stub + payload back to the
-original file size, and write `\BOOTMGR` with `tools/fat_replace.py`
-(`tools/fat_write.py` silently no-ops on FAT *root* files), then push partition 1
-with `tools/push_partition.py`. For winload/ntoskrnl (on the MainOS NTFS):
-patch + recompute CheckSum and write the bytes in place by runlist
-(`tools/ntfs_inplace.py`); a dirty overlay's directory index may be unusable, so
-locate files by a flat MFT scan rather than through ntfs-3g.
+**Deploy.** For bootmgr: unpack `\BOOTMGR`'s payload
+(`tools/xca_huff_decompress.py` at file `0x88b0`), patch the decompressed PE at
+`0x19d5a` (`tools/patch_bootchain.py --stage bootmgr`, which also recomputes its
+CheckSum), then re-splice it into the container with `tools/bmxh_repack.py`
+(recompress, rewrite the `BMXH` compressed length) and write `\BOOTMGR` with
+`tools/fat_replace.py` (`tools/fat_write.py` silently no-ops on FAT *root*
+files), then push partition 1 with `tools/push_partition.py`. For
+winload/ntoskrnl (on the MainOS NTFS): patch with `tools/patch_bootchain.py`
+(winload) / `tools/patch_kernel_ci.py` (ntoskrnl) — each recomputes the
+CheckSum — and write the bytes in place by runlist (`tools/ntfs_inplace.py`); a
+dirty overlay's directory index may be unusable, so locate files by a flat MFT
+scan rather than through ntfs-3g.
 
 **Proven.** A patched bootmgr → patched winload → patched ntoskrnl stack boots
-to the Start screen, stable, with lsass alive, and the three kernel page-hash
-sites confirmed live in RAM — i.e. a modified kernel image loads and runs.
+to the Start screen, stable, with lsass alive — i.e. a modified kernel image
+loads and runs. Re-verified on the current build: `patch_bootchain.py` reproduces
+the deployed winload byte-for-byte and `bmxh_repack.py` the deployed `\BOOTMGR`
+(which is ~10 KiB larger than stock), the kernel carries the `patch_kernel_ci.py`
+branch-fixes, and the overlay boots to the Start screen with the network up.
 
 ### Relevance to real devices
 

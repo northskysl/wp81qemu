@@ -75,6 +75,10 @@ tools/
   patch_ncryptsslp.py      add 0xC02F/0xC030 to NCRYPTSSLP.DLL (repurpose CBC records)
   patch_schannel.py        teach SCHANNEL.DLL to accept/drive 0xC02F/0xC030 (code cave)
   patch_sysreg.py          register 0xC02F/0xC030 in the SYSTEM hive so schannel offers them
+  patch_bootchain.py       unlock a boot stage (bootmgr/winload) so a modified next stage loads
+  bmxh_repack.py           splice a patched bootmgr PE back into the \BOOTMGR BMXH container
+  patch_kernel_ci.py       relax ntoskrnl per-page CI so a packaged app (IE) maps a patched page
+  install_root.py          add trusted roots (e.g. DigiCert G2/G3) to a SOFTWARE hive ROOT store
   vmctl.py                 QMP control: screendump, input events, for headless UI tests
   vmtype.py                QMP: send keystrokes to the guest (qcode keys)
   connect_hook.c           LD_PRELOAD shim: redirect guest :443 to a local test server
@@ -144,9 +148,10 @@ Reboot. The kernel now receives ` TESTSIGNING` on its command line and
 
 ### Adding the ECDHE-RSA-GCM suites (the TLS work, end to end)
 
-The full fix is three parts — two patched DLLs **and** a registry edit. All
-three targets live inside the MainOS partition, so extract it once, edit the
-three files in place, and push the partition back in one shot. Every patch is
+For the **OS schannel client** the fix is three parts — two patched DLLs **and**
+a registry edit (the in-browser result adds two more steps, below). All three
+targets live inside the MainOS partition, so extract it once, edit the three
+files in place, and push the partition back in one shot. Every patch is
 size-stable (the DLL patches are surgical / code-cave; the hive edit is a
 same-length rename), so `ntfs_inplace.py` can overwrite each file without
 resizing, and no `ntfs_set_initsize.py` step is needed.
@@ -187,6 +192,58 @@ file's steps 1–3 and the same step 4.
 > loaded the image under TESTSIGNING, but the corrupted name broke TLS at
 > runtime and caused spontaneous reboots. Fix strings carefully and recompute
 > PE checksums.
+
+### Completing the handshake in the browser (kernel CI fix + boot-chain unlock)
+
+The steps above satisfy the **OS schannel client**. IE Mobile is a packaged
+process whose patched image page is validated by a kernel path the BCD smuggle
+doesn't cover, so an in-browser result also needs `ntoskrnl.exe`'s per-page CI
+relaxed — which in turn means loading a modified kernel, i.e. the boot-chain
+binary unlock (engineering log §3). Patch the kernel, then unlock each boot
+stage that validates the next. Applied **on top of** the GCM steps above.
+
+Both kernel binaries live in `\Windows\System32` on MainOS. `ntoskrnl.exe` reads
+out with `ntfscat`; `winload.exe` does not on this image — reach the boot files
+through the tools' MFT-scan path handling, not plain ntfs-3g (engineering log §3).
+
+```bash
+# --- kernel: relax per-page CI; winload: so the modified kernel loads (MainOS, p5) ---
+ntfscat mainos.img /Windows/system32/ntoskrnl.exe > ntoskrnl.orig   # winload.orig: see §3
+python3 tools/patch_kernel_ci.py ntoskrnl.orig ntoskrnl.exe
+python3 tools/patch_bootchain.py winload.orig  winload.exe            # --stage auto (winload @0x360fd)
+python3 tools/ntfs_inplace.py mainos.img /Windows/system32/ntoskrnl.exe  ntoskrnl.exe
+python3 tools/ntfs_inplace.py mainos.img /Windows/system32/winload.exe   winload.exe
+python3 tools/push_partition.py mainos.orig.img mainos.img test.qcow2 88193
+
+# --- bootmgr: so the modified winload loads (EFIESP, partition 1, a FAT-root file) ---
+qemu-img dd -f qcow2 -O raw if=test.qcow2 of=efiesp.img bs=512 skip=1 count=65536
+cp efiesp.img efiesp.orig.img
+python3 tools/fat_read.py efiesp.img BOOTMGR BOOTMGR
+python3 tools/xca_huff_decompress.py BOOTMGR 0x88b0 bootmgr.pe        # declen = BMXH @0x68a8
+python3 tools/patch_bootchain.py bootmgr.pe bootmgr.pe.patched --stage bootmgr
+python3 tools/bmxh_repack.py BOOTMGR bootmgr.pe.patched BOOTMGR.new   # truncates, checksums, recompresses
+python3 tools/fat_replace.py efiesp.img BOOTMGR BOOTMGR.new
+python3 tools/push_partition.py efiesp.orig.img efiesp.img test.qcow2 1
+```
+
+### Trusting modern roots (so real Microsoft sites validate)
+
+The 2014 image's root store predates today's public roots. Install the ones the
+live endpoints chain to — DigiCert Global Root G2 (RSA; `iecvlist`) and G3 (ECC;
+`discoveryservice`):
+
+```bash
+ntfscat mainos.img /Windows/system32/config/SOFTWARE > SOFTWARE.orig
+python3 tools/install_root.py SOFTWARE.orig SOFTWARE digicert_g2.der digicert_g3.der
+# if install_root reports the hive grew past the NTFS initialized size, raise it first:
+#   python3 tools/ntfs_set_initsize.py mainos.img 17372 <new-size> 0x40000
+python3 tools/ntfs_inplace.py mainos.img /Windows/system32/config/SOFTWARE SOFTWARE
+python3 tools/push_partition.py mainos.orig.img mainos.img test.qcow2 88193
+```
+
+With these in place IE Mobile fetches the live `iecvlist.microsoft.com` compat
+list over 0xC030. (`discoveryservice.windowsphone.com` still fails — its own
+certificate expired in 2024, a Microsoft-side expiry.)
 
 ## The CI bypass, in one paragraph
 
@@ -267,7 +324,7 @@ cert. Details and the reverse-engineering path are in `docs/ENGINEERING-LOG.md`
 | `dump_bcd.py` | Dump the whole BCD hive (keys, value types, UTF-16 previews). |
 | `fat_read.py` / `fat_write.py` | Read/write a file inside a FAT16/FAT32 partition image (LFN-aware). |
 | `fat_replace.py` | Replace a file's contents in a FAT16 image, including FAT **root** files like `\BOOTMGR` that `fat_write.py` silently skips (grows/shrinks the cluster chain). |
-| `xca_huff_decompress.py` / `xca_huff_compress.py` | Unpack / repack the LZXPRESS-Huffman ([MS-XCA]) `bootmgr.exe` payload, for the boot-chain binary unlock (§3). The compressor is match-capable so the repacked payload fits the original compressed size. |
+| `xca_huff_decompress.py` / `xca_huff_compress.py` | Unpack / repack the LZXPRESS-Huffman ([MS-XCA]) `bootmgr.exe` payload, for the boot-chain binary unlock (§3). The compressor is match-capable so the repacked payload stays within the boot stub's load buffer (which has headroom past the original compressed size; a literals-only stream would overflow it). |
 | `hive_replay.py` | Replay Win8.1 hive logs to make a dirty hive clean. |
 | `ntfs_inplace.py` | Overwrite a file inside an NTFS partition image in place. |
 | `ntfs_set_initsize.py` | Raise a file's initialized NTFS size (needed when a hive grows). |
@@ -278,6 +335,8 @@ cert. Details and the reverse-engineering path are in `docs/ENGINEERING-LOG.md`
 | `patch_ncryptsslp.py` | Add 0xC02F/0xC030 by repurposing the unused ECDHE-RSA-CBC records in `NCRYPTSSLP.DLL` (in place; fixes the PE checksum). |
 | `patch_schannel.py` | Retarget the two hardcoded suite-ID gates in `SCHANNEL.DLL` into a `.text` code cave so 0xC02F/0xC030 are accepted and correctly driven. |
 | `patch_sysreg.py` | Register the GCM suites in an offline `SYSTEM` hive so schannel *offers* them: size-stable rename of the six unused ECDHE-RSA-CBC-SHA2 names to their GCM equivalents across the `Functions` lists and per-suite subkeys, with `lh` hash/sort and base-block checksum repair. |
+| `patch_bootchain.py` | Unlock a boot stage so a modified next stage loads: force `ImgpFilterValidationFailure`→`STATUS_SUCCESS` (`xor eax,eax; ret 4`) at the stage entry and recompute the PE checksum. Auto-detects `winload.exe` (@0x360fd) vs the decompressed `bootmgr.exe` (@0x19d5a); `--stage`, `--check`. |
+| `bmxh_repack.py` | Splice a patched decompressed `bootmgr.exe` back into the `\BOOTMGR` BMXH container: truncate to the original decompressed length, recompute the PE checksum, recompress (via `xca_huff_compress.py`), and rewrite the BMXH compressed length. |
 | `patch_kernel_ci.py` | Relax `ntoskrnl.exe`'s per-page CI so a packaged app (IE) can map a patched user-mode image page: branch-redirect both `STATUS_INVALID_IMAGE_HASH` gates (the load-time `MiValidateImagePages` and the on-demand prototype-PTE resolver) to their page-insert success block, then recompute the PE checksum. Needs the §3 boot-chain unlock to load. `--check` to preview. |
 | `install_root.py` | Add trusted root certificates (DER/PEM) to the ROOT store of an offline `SOFTWARE` hive so modern chains validate (e.g. DigiCert Global Root G2/G3); optionally clears revocation checking. May grow the hive → raise initialized size with `ntfs_set_initsize.py` first. |
 | `vmctl.py` | QMP helper: `shot FILE.ppm`, tap/click events, for headless UI tests. |

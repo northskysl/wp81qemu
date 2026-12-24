@@ -26,7 +26,7 @@ BASE="$ROOT/flash.update1.vhd"
 VGAROM="$ROOT/firmware/vgabios-480x800.bin"
 WORK="$ROOT/work"
 
-DISK="$DIR/test.qcow2"
+DISK="$ROOT/test.qcow2"
 MEM=1024
 NET=1
 PCAP=0

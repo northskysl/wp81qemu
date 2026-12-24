@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""
+r"""
 LZXPRESS-Huffman compressor ([MS-XCA]) matching tools/xca_huff_decompress.py.
 
 Repacks a patched bootmgr.exe back into the BOOTMGR payload. It is match-capable
-(not literals-only) specifically so the result fits inside the original
-compressed size, which the boot stub's fixed load buffer requires -- a
-literals-only stream inflates the file and fails to boot (see
-docs/ENGINEERING-LOG.md §3). Matches are capped at length 17 (ml_final <= 14) so
-every match symbol stays within the bitstream (no extra length bytes).
+(not literals-only) so the result stays within the boot stub's load buffer. That
+buffer is not limited to the original compressed size -- the patched \BOOTMGR is
+~10 KiB larger than stock and boots fine -- but a literals-only stream roughly
+doubles the payload and overflows it (see docs/ENGINEERING-LOG.md section 3).
+Matches are capped at length 17 (ml_final <= 14) so every match symbol stays
+within the bitstream (no extra length bytes). Pair with tools/bmxh_repack.py,
+which calls this and re-splices the blob into the \BOOTMGR container.
 
 usage: xca_huff_compress.py IN OUT
 """
